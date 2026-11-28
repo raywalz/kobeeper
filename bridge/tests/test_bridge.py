@@ -747,6 +747,34 @@ class InstallTests(unittest.TestCase):
             with self.assertRaises(InstallError):
                 install(Path(d), "http://x:1", "")
 
+    def test_install_over_ssh(self):
+        import stat
+        from beeperbridge.install import install_ssh
+        with tempfile.TemporaryDirectory() as d:
+            ko = Path(d) / "dev" / "koreader"
+            (ko / "plugins").mkdir(parents=True)
+            (ko / "settings").mkdir()
+            (ko / "settings" / "beeper.lua").write_text('return {\n    ["mark_read"] = false,\n}\n')
+            (ko / "plugins" / "beeper.koplugin").mkdir()
+            (ko / "plugins" / "beeper.koplugin" / "_meta.lua").write_text('return { name = "beeper" }')
+            (ko / "plugins" / "beeper.koplugin" / "stale.lua").write_text("old")
+            fake = Path(d) / "ssh"  # runs the remote command here, as sh would on the device
+            fake.write_text('#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n')
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            dest, settings = install_ssh("root@kobo", "http://100.1.2.3:8788", "tok",
+                                         koreader=str(ko), ssh_command=str(fake))
+            self.assertEqual(dest, f"{ko}/plugins/beeper.koplugin")
+            self.assertTrue((ko / "plugins" / "beeper.koplugin" / "main.lua").exists())
+            self.assertFalse((ko / "plugins" / "beeper.koplugin" / "stale.lua").exists())
+            text = (ko / "settings" / "beeper.lua").read_text()
+            self.assertIn('"tok"', text)
+            self.assertIn('["mark_read"] = false', text)
+            (ko / "plugins" / "beeper.koplugin" / "_meta.lua").write_text('return { name = "other" }')
+            with self.assertRaises(InstallError):
+                install_ssh("root@kobo", "http://x:1", "", koreader=str(ko), ssh_command=str(fake))
+            with self.assertRaises(InstallError):  # no KOReader there
+                install_ssh("root@kobo", "http://x:1", "", koreader=str(Path(d) / "nope"), ssh_command=str(fake))
+
     def test_write_settings_escapes(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "s.lua"

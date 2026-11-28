@@ -2,6 +2,10 @@
 
     python3 -m beeperbridge install-plugin /media/$USER/KOBOeReader [--url URL]
 
+or onto one reachable over SSH (KOReader's own SSH server, or the device's):
+
+    python3 -m beeperbridge install-plugin --ssh root@kobo [--port 2222]
+
 Finds KOReader's folder on the device (or takes it directly), copies plugin/beeper.koplugin
 into its plugins folder, and writes the bridge address and token from .env into
 settings/beeper.lua, so nothing has to be typed on the e-reader.
@@ -13,7 +17,10 @@ import argparse
 import ipaddress
 import os
 import re
+import shlex
 import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 from .config import REPO, load_dotenv
@@ -92,28 +99,85 @@ def install(target: Path, url: str, token: str, plugin: Path = PLUGIN) -> tuple[
     return dest, settings
 
 
+# Where KOReader lives on devices, for installs over SSH: Kobo, Kindle, PocketBook.
+SSH_LAYOUTS = ("/mnt/onboard/.adds/koreader", "/mnt/us/koreader", "/mnt/ext1/applications/koreader")
+
+
+def _ssh(ssh: list[str], command: str, data: bytes | None = None) -> str:
+    try:
+        out = subprocess.run([*ssh, command], input=data, capture_output=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise InstallError(f"ssh failed: {e}") from None
+    if out.returncode != 0:
+        detail = out.stderr.decode(errors="replace").strip().splitlines()
+        raise InstallError(f"ssh failed: {detail[-1] if detail else out.returncode}")
+    return out.stdout.decode(errors="replace")
+
+
+def install_ssh(host: str, url: str, token: str, port: int | None = None, koreader: str | None = None,
+                ssh_command: str = "ssh", plugin: Path = PLUGIN) -> tuple[str, str]:
+    """Like install(), onto a device over SSH. Returns (plugin folder, settings file) there."""
+    ssh = [ssh_command, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    if port:
+        ssh += ["-p", str(port)]
+    ssh.append(host)
+    candidates = [koreader] if koreader else list(SSH_LAYOUTS)
+    found = _ssh(ssh, "for d in " + " ".join(shlex.quote(c) for c in candidates)
+                 + '; do [ -d "$d/plugins" ] && echo "$d" && break; done').strip()
+    if not found:
+        raise InstallError(f"No KOReader folder on {host}. Looked in: {', '.join(candidates)}. "
+                           "Pass --koreader with the folder that holds KOReader's plugins folder.")
+    ko = shlex.quote(found)
+    name = plugin.name
+    meta = _ssh(ssh, f"cat {ko}/plugins/{name}/_meta.lua 2>/dev/null || true")
+    if meta.strip() and not re.search(r'name\s*=\s*"beeper"', meta):
+        raise InstallError(f"{found}/plugins/{name} exists and isn't this plugin; not replacing it.")
+    old_settings = _ssh(ssh, f"cat {ko}/settings/beeper.lua 2>/dev/null || true")
+    with tempfile.TemporaryDirectory() as tmp:
+        local = Path(tmp) / "koreader"
+        (local / "plugins").mkdir(parents=True)
+        if old_settings.strip():
+            (local / "settings").mkdir()
+            (local / "settings" / "beeper.lua").write_text(old_settings)
+        install(local, url, token, plugin)
+        tar = subprocess.run(["tar", "-C", str(local), "-cf", "-", f"plugins/{name}", "settings/beeper.lua"],
+                             capture_output=True, check=True).stdout
+    _ssh(ssh, f"rm -rf {ko}/plugins/{name} && mkdir -p {ko}/settings && tar -C {ko} -xf - && sync", tar)
+    return f"{found}/plugins/{name}", f"{found}/settings/beeper.lua"
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
         prog="beeperbridge install-plugin",
         description="Copy the plugin onto a connected e-reader and set its bridge address and token.")
-    ap.add_argument("target", type=Path,
+    ap.add_argument("target", type=Path, nargs="?",
                     help="the e-reader's drive (e.g. /media/$USER/KOBOeReader, /Volumes/KOBOeReader) "
                          "or its KOReader folder")
+    ap.add_argument("--ssh", metavar="USER@HOST",
+                    help="install over SSH instead (e.g. root@kobo); KOReader's own SSH server is on "
+                         "port 2222 (Settings → Network → SSH server)")
+    ap.add_argument("--port", type=int, help="SSH port (default: 22)")
+    ap.add_argument("--koreader", help="KOReader's folder on the device, if not a usual place")
     ap.add_argument("--url", help="bridge address for the e-reader (default: from BRIDGE_HOST and "
                                   "BRIDGE_PORT); use this for a tunnel's https:// address")
     ap.add_argument("--env", type=Path, default=REPO / ".env",
                     help="dotenv file to read (default: .env at the repo root)")
     args = ap.parse_args(argv)
+    if bool(args.target) == bool(args.ssh):
+        ap.error("give the e-reader's drive, or --ssh USER@HOST")
     load_dotenv(args.env)
     try:
         url = (args.url or bridge_url(dict(os.environ))).rstrip("/")
         token = os.environ.get("BRIDGE_TOKEN", "")
-        dest, settings = install(args.target, url, token)
+        if args.ssh:
+            dest, settings = install_ssh(args.ssh, url, token, port=args.port, koreader=args.koreader)
+        else:
+            dest, settings = install(args.target, url, token)
     except InstallError as e:
         print(f"install-plugin: {e}")
         return 1
     print(f"Copied the plugin to {dest}")
     print(f"Wrote {settings}: bridge address {url}, " + ("with your BRIDGE_TOKEN" if token else "no token"))
-    print("Eject the e-reader and restart KOReader (or, if KOBeeper was already installed, "
-          "choose Reload KOBeeper).")
+    print(("Restart KOReader" if args.ssh else "Eject the e-reader and restart KOReader")
+          + " (or, if KOBeeper was already installed, choose Reload KOBeeper).")
     return 0

@@ -1,8 +1,17 @@
 # KOBeeper
 
-Your Beeper chats (WhatsApp, Signal, iMessage, Telegram, Slack, …) on a KOReader
-e-reader: an inbox, chats with photos, replies, and inbox triage. The T3 KOde
-setup, used for messages instead.
+[![tests](https://github.com/raywalz/kobeeper/actions/workflows/tests.yml/badge.svg)](https://github.com/raywalz/kobeeper/actions/workflows/tests.yml)
+
+**Your [Beeper](https://www.beeper.com) chats on an e-reader.**
+
+A [KOReader](https://koreader.rocks) plugin (Lua) and a small bridge (Python) that bring
+every chat Beeper connects (WhatsApp, Signal, Instagram, Discord, Telegram, Slack, iMessage
+and more) to a Kobo, Kindle, PocketBook, or anything else that runs KOReader: an inbox,
+chats with photos, replies, and inbox triage, drawn for e-ink.
+
+It's a sibling of [T3 KOde](https://github.com/raywalz/t3kode), which does the same for
+[T3 Code](https://github.com/pingdotgg/t3code) agent threads, and shares its design: a thin
+plugin on the e-reader, and a bridge on a computer that does the network-specific work.
 
 <img src="docs/screenshots/inbox.png" width="32%" alt="Inbox: unread chats in bold with a dot, network and time on the right">
 <img src="docs/screenshots/chat.png" width="32%" alt="A group chat: day headings, your messages indented, a grayscale photo, a quoted reply, a voice note's transcript">
@@ -22,7 +31,8 @@ ids, pre-rendered HTML, and photos shrunk to grayscale.
 - **Inbox**: unread chats get a dot and bold, with a count, network and time. Pinned chats
   come first; muted ones are dimmed. The menu button switches between Inbox, Unread only,
   and Archived.
-- **Chats**: day headings, sender names, your own messages indented, replies with the
+- **Chats**: day headings, sender names (in Discord channels, each member's name in that
+  server), your own messages indented, replies with the
   message they answer, reactions, photos (tap for full screen), video preview frames, and
   voice notes with their transcript when Beeper has one. **Earlier messages** at the top
   loads more. Emoji show as black-and-white pictures, using the bundled [Noto Emoji](https://fonts.google.com/noto/specimen/Noto+Emoji) font (SIL Open Font License, `NotoEmoji-OFL.txt`). Settings can switch to names instead (`(thumbs up)`).
@@ -34,10 +44,21 @@ ids, pre-rendered HTML, and photos shrunk to grayscale.
 - **Staying current**: the list checks every 30 s and an open chat every 15 s. Neither
   redraws unless something changed. Wi-Fi comes back on when needed after sleep.
 
+## What you need
+
+- **An e-reader with [KOReader](https://koreader.rocks)** (tested on a Kobo Clara BW with
+  KOReader 2025.08), on Wi-Fi.
+- **A computer that's always on**, running [Beeper Desktop](https://www.beeper.com/download)
+  signed in to your Beeper account (the free plan works), and Python 3.10 or newer for the
+  bridge. The bridge uses only Python's standard library. Tested on Linux, where Beeper
+  Desktop can run without a screen; see below. iMessage needs Beeper Desktop on a Mac.
+- **A network path from the e-reader to that computer**: the same Wi-Fi, or
+  [Tailscale](https://tailscale.com) (on the e-reader too) to reach it from anywhere.
+
 ## Set up
 
-On the machine that will run Beeper Desktop (always on; it can be the same box as the
-T3 KOde bridge):
+On the machine that will run Beeper Desktop (it can be the same one that runs the
+T3 KOde bridge, if you use that):
 
 1. **Beeper Desktop**: install it, log in, and turn on **Settings → Integrations → Desktop
    API**. Leave **Remote Access** off; the bridge connects locally. On a machine with no
@@ -55,6 +76,13 @@ T3 KOde bridge):
    `python3 -m beeperbridge install-plugin /media/$USER/KOBOeReader` (from `bridge/`).
    This copies the plugin and writes the bridge address and token, so nothing needs typing.
    Eject, restart KOReader, and open **Tools → KOBeeper**.
+
+   Or, over SSH, with no cable:
+   `python3 -m beeperbridge install-plugin --ssh root@<e-reader's address>`. It finds
+   KOReader's folder on Kobo, Kindle and PocketBook layouts (`--koreader` if yours is
+   elsewhere). KOReader's own SSH server (**Settings → Network → SSH server**) listens on
+   port 2222, so add `--port 2222` for that; add your public key there, or allow logins
+   without a password while you install. Then restart KOReader.
 
 ## Updating
 
@@ -76,7 +104,7 @@ the bridge, then tap **Update KOBeeper on this e-reader** (or run `install-plugi
 - A release bumps both `__version__` (bridge/beeperbridge/__init__.py) and the plugin's
   `_meta.lua` version (a test checks they match), then tags `vX.Y.Z`.
 
-This works the same way as T3 KOde's updates.
+This works the same way as [T3 KOde's updates](https://github.com/raywalz/t3kode#updating).
 
 ## Try it without Beeper
 
@@ -92,8 +120,9 @@ the other side answers a few seconds later.
 - Tests: `cd bridge && python3 -m unittest discover -s tests`. CI also checks that the
   plugin's Lua files parse.
 - API between the device and the bridge: [docs/bridge-api.md](docs/bridge-api.md).
-- The plugin forks T3 KOde's HTTP client (`beeper_api.lua`), full-screen view
-  (`beeper_threadview.lua`) and gesture pass-through (`beeper_gestures.lua`).
+- The plugin forks [T3 KOde](https://github.com/raywalz/t3kode)'s HTTP client
+  (`beeper_api.lua`), full-screen view (`beeper_threadview.lua`) and gesture pass-through
+  (`beeper_gestures.lua`); the bridge forks its server and updater.
 - After copying new plugin files to the device, use **menu → Reload KOBeeper**.
 
 ## Limits
@@ -101,6 +130,8 @@ the other side answers a few seconds later.
 - Beeper warns that sending a lot can get a network account flagged. This only sends
   what you type, one message at a time.
 - Beeper Desktop has to be running. Chats on Beeper's cloud bridges can show history
-  late, while Beeper indexes it.
+  late, while Beeper indexes it. Accounts you connected "on device" on another computer
+  (shown under **On Other Devices** in Beeper's settings) aren't on this one; connect
+  them here too to see those chats.
 - New messages are found by checking; the bridge doesn't use Beeper's experimental
   WebSocket yet.
