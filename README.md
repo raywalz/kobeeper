@@ -56,6 +56,28 @@ T3 KOde bridge):
    This copies the plugin and writes the bridge address and token, so nothing needs typing.
    Eject, restart KOReader, and open **Tools → KOBeeper**.
 
+## Updating
+
+When there's a new release, the chat list says so at the top. Tap it, then **Update**:
+the bridge tests the new version, updates itself and restarts, and then the plugin
+updates from the bridge. If the new version's tests fail, nothing changes. A plugin
+older than its bridge (say, after you updated the bridge by hand) gets an **Update
+KOBeeper on this e-reader** row of its own.
+
+The bridge updates itself only when it runs from a git clone with no local changes,
+and only by fast-forwarding to a release tag (`vX.Y.Z`) of that clone's own remote.
+Otherwise the row says what's in the way, and you update by hand: `git pull`, restart
+the bridge, then tap **Update KOBeeper on this e-reader** (or run `install-plugin` again).
+
+- `python3 -m beeperbridge rollback` goes back to the version before the last update;
+  restart the bridge afterwards.
+- The bridge looks for releases about once a day by asking its git remote for tags.
+  `UPDATE_CHECK=0` in `.env` turns that off. An `https://` remote works without keys.
+- A release bumps both `__version__` (bridge/beeperbridge/__init__.py) and the plugin's
+  `_meta.lua` version (a test checks they match), then tags `vX.Y.Z`.
+
+This works the same way as T3 KOde's updates.
+
 ## Try it without Beeper
 
 ```sh

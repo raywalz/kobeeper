@@ -99,3 +99,17 @@ A retry with the same `client_msg_id` within 10 minutes isn't sent again.
 The image, at most `w` pixels wide, grayscale JPEG (with Pillow or ImageMagick on the
 bridge; otherwise the original). Cached on disk. Only images in a chat the device has
 opened since the bridge started are known.
+
+### Updates: `GET /v1/update`, `POST /v1/update`, `GET /v1/plugin`, `GET /v1/plugin/files/<name>`
+
+As in T3 KOde. The chat list carries `update`:
+
+```json
+{"bridge": "0.1.1", "plugin": "0.1.1", "release": "0.1.2", "self_update": true, "status": "idle"}
+```
+
+`release` is a newer release tag, or null. With `self_update` false, `manual` says why the
+bridge can't update itself. `status` is `idle`, `updating`, `restarting` or `failed` (with
+`message`). `POST /v1/update {"action": "update"}` starts an update (`"check"` checks now).
+`GET /v1/plugin` lists the plugin's files with sizes and SHA-256; the device downloads each
+from `/v1/plugin/files/<name>`, checks it, and swaps the plugin folder.

@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__, render
 from .core import Bridge, BridgeError
 from .images import ImageError
+from .update import UpdateError, plugin_file, plugin_manifest
 
 log = logging.getLogger("beeperbridge.http")
 
@@ -43,7 +44,7 @@ def _flag(q: dict, key: str) -> bool:
     return q.get(key, ["0"])[0] in ("1", "true", "yes")
 
 
-def make_handler(bridge: Bridge, device_token: str):
+def make_handler(bridge: Bridge, device_token: str, restart=None):
     routes = [
         ("GET", re.compile(r"^/v1/health$"), "health"),
         ("GET", re.compile(r"^/v1/chats$"), "list"),
@@ -53,6 +54,10 @@ def make_handler(bridge: Bridge, device_token: str):
         ("POST", re.compile(r"^/v1/chats/(\w+)/send$"), "send"),
         ("POST", re.compile(r"^/v1/chats/(\w+)/(read|unread|archive|unarchive)$"), "action"),
         ("GET", re.compile(r"^/v1/img/(\w+)(?:\.jpg)?$"), "image"),
+        ("GET", re.compile(r"^/v1/update$"), "update_info"),
+        ("POST", re.compile(r"^/v1/update$"), "update"),
+        ("GET", re.compile(r"^/v1/plugin$"), "plugin"),
+        ("GET", re.compile(r"^/v1/plugin/files/([\w.-]+)$"), "plugin_file"),
     ]
 
     class Handler(BaseHTTPRequestHandler):
@@ -71,11 +76,11 @@ def make_handler(bridge: Bridge, device_token: str):
             self.end_headers()
             self.wfile.write(data)
 
-        def _send_bytes(self, data: bytes, ctype: str) -> None:
+        def _send_bytes(self, data: bytes, ctype: str, cache: str = "private, max-age=86400") -> None:
             self.send_response(200)
             self.send_header("content-type", ctype)
             self.send_header("content-length", str(len(data)))
-            self.send_header("cache-control", "private, max-age=86400")
+            self.send_header("cache-control", cache)
             self.end_headers()
             self.wfile.write(data)
 
@@ -123,12 +128,14 @@ def make_handler(bridge: Bridge, device_token: str):
                 if m == method and match:
                     try:
                         result = getattr(self, "r_" + name)(q, *match.groups())
-                        if isinstance(result, tuple):  # (bytes, content type)
+                        if isinstance(result, tuple):  # (bytes, content type[, cache-control])
                             self._send_bytes(*result)
                         else:
                             self._send(200, result)
                     except (BridgeError, ImageError) as e:
                         self._send(e.status, {"error": str(e)})
+                    except UpdateError as e:
+                        self._send(409, {"error": str(e)})
                     except Exception as e:
                         log.exception("request failed")
                         self._send(502, {"error": f"request failed: {e}"})
@@ -175,6 +182,31 @@ def make_handler(bridge: Bridge, device_token: str):
         def r_image(self, q, image_id):
             return bridge.images.get(image_id, _int(q, "w", 1000, 64, 4000))
 
+        def _updater(self):
+            if not bridge.updater:
+                raise BridgeError(404, "updates aren't available here")
+            return bridge.updater
+
+        def r_update_info(self, q):
+            return self._updater().info()
+
+        def r_update(self, q):
+            action = self._body().get("action")
+            if action == "check":
+                self._updater().check()
+                return self._updater().info()
+            if action == "update":
+                if restart is None:
+                    raise BridgeError(409, "this bridge can't restart itself")
+                return self._updater().start(restart)
+            raise BridgeError(400, "action is `check` or `update`")
+
+        def r_plugin(self, q):
+            return plugin_manifest()
+
+        def r_plugin_file(self, q, name):
+            return plugin_file(name), "application/octet-stream", "no-store"
+
     return Handler
 
 
@@ -190,5 +222,6 @@ class _Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(bridge: Bridge, host: str, port: int, device_token: str) -> ThreadingHTTPServer:
-    return _Server((host, port), make_handler(bridge, device_token))
+def serve(bridge: Bridge, host: str, port: int, device_token: str, restart=None) -> ThreadingHTTPServer:
+    """`restart()` runs the bridge again after a self-update (see update.Updater)."""
+    return _Server((host, port), make_handler(bridge, device_token, restart))

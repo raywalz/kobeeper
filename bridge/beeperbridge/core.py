@@ -95,9 +95,10 @@ class Ids:
 
 class Bridge:
     def __init__(self, client, *, poll: float = 10.0, state_dir: Path | None = None,
-                 images: Images | None = None):
+                 images: Images | None = None, updater=None):
         self.client = client
         self.poll = poll
+        self.updater = updater  # update.Updater: release checks and self-updates
         self.ids = Ids(state_dir / "ids.json" if state_dir else None)
         self.images = images or Images(client, state_dir / "images" if state_dir else None)
         self.names = Names(client)
@@ -127,8 +128,13 @@ class Bridge:
 
     def _run(self) -> None:
         while not self._stop.is_set():
+            if self.updater and self.updater.due():
+                self.updater.last_check = time.monotonic()  # one check at a time
+                threading.Thread(target=self.updater.check, name="release-check", daemon=True).start()
             try:
                 self.refresh_chats()
+            except BeeperError:
+                pass  # logged, and shown to the device as a notice
             except Exception:
                 log.exception("checking Beeper's chats failed")
             self._stop.wait(self.poll)
@@ -235,6 +241,8 @@ class Bridge:
                 "unread": sum(1 for r in rows if (r["unread"] or r["marked_unread"]) and not r["archived"])}
         if self.problem:
             body["notice"] = self.problem
+        if self.updater:
+            body["update"] = self.updater.info()
         return body
 
     def wait_list(self, v: int, timeout: float) -> bool:
