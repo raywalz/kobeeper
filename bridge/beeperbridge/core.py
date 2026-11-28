@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -27,6 +28,12 @@ MAX_TEXT = 4000
 SENT_KEEP = 600  # seconds a client_msg_id is remembered, so a retried send isn't sent twice
 PENDING_KEEP = 120  # seconds a sent message shows as "sending…" until Beeper lists it
 FILTERS = ("inbox", "unread", "archived", "all")
+
+
+def _match_key(text: str) -> str:
+    """Text reduced to its letters and digits, for matching a sent message to Beeper's copy.
+    Beeper turns markdown into HTML ("- a" comes back as "• a", "*b*" as "b")."""
+    return re.sub(r"[\W_]+", "", text).lower()
 
 
 class BridgeError(Exception):
@@ -415,11 +422,12 @@ class Bridge:
         if not entries:
             return []
         now = time.monotonic()
-        mine = [render.message_text(m) for m in messages[-20:] if m.get("isSender")]
+        mine = [_match_key(render.message_text(m)) for m in messages[-20:] if m.get("isSender")]
         keep = []
         for when, text in entries:
-            if text in mine:
-                mine.remove(text)
+            key = _match_key(text)
+            if key in mine:
+                mine.remove(key)
             elif now - when < PENDING_KEEP:
                 keep.append((when, text))
         if keep:

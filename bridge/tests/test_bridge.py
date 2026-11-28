@@ -219,6 +219,15 @@ class SendTests(unittest.TestCase):
         self.assertNotIn("sending…", view["html"])
         self.assertEqual(view["html"].count("On my way"), 1)
 
+    def test_pending_matches_markdown_beeper_formatted(self):
+        self.bridge.send(self.sid, "within reach\n\n- sent from my ereader", client_msg_id="md")
+        with self.fake.lock:
+            self.fake._add("!fam:wa", None,
+                           "<p>within reach</p>\n<ul>\n<li>sent from my ereader</li>\n</ul>")
+        view = self.bridge.chat_view(self.sid)
+        self.assertNotIn("sending…", view["html"])
+        self.assertEqual(view["html"].count("sent from my ereader"), 1)
+
     def test_retry_with_same_id_sends_once(self):
         self.bridge.send(self.sid, "hi", client_msg_id="same")
         self.bridge.send(self.sid, "hi", client_msg_id="same")
