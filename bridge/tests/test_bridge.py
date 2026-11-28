@@ -401,7 +401,8 @@ class ImageTests(unittest.TestCase):
             ref = images.ref({"type": "img", "id": "mxc://demo/beach"}, "beach")
             image_id = ref.split("bkimg:")[1].split('"')[0]
             data, ctype = images.get(image_id, 200)
-            self.assertEqual(ctype, "image/jpeg")
+            # Grayscale JPEG with Pillow or ImageMagick; without either, the original (a PNG here).
+            self.assertEqual(ctype, "image/jpeg" if images.pillow or images.converter else "image/png")
             if images.pillow:
                 from PIL import Image
                 with Image.open(io.BytesIO(data)) as im:
@@ -530,7 +531,8 @@ class ServerTests(unittest.TestCase):
         status, body = self.json("POST", f"/v1/chats/{sid}/archive")
         self.assertEqual((status, body["ok"]), (200, True))
         status, img_ct, data = self.call("GET", f"/v1/img/{view['images'][0]}.jpg?w=300")
-        self.assertEqual((status, img_ct), (200, "image/jpeg"))
+        converts = self.bridge.images.pillow or self.bridge.images.converter
+        self.assertEqual((status, img_ct), (200, "image/jpeg" if converts else "image/png"))
         status, waited = self.json("GET", f"/v1/chats/wait?v=0&timeout=0")
         self.assertTrue(waited["changed"])
 
