@@ -309,6 +309,28 @@ class DiscordNamesTests(unittest.TestCase):
         self.bridge.refresh_chats()
         self.assertEqual(calls, [gif["id"]])  # once, then from memory
 
+    def test_membership_notices_are_hidden(self):
+        cid = "!chan:discord"
+        for i, m in enumerate(self.fake.messages[cid]):  # a quiet channel
+            m["timestamp"] = f"2020-01-01T00:00:0{i}.000Z"
+        real = self.fake.messages[cid][-1]
+        self.fake._add(cid, "@discordgobot:beeper.local", "Zed was invited to the chat", type=None,
+                       senderID="@discordgobot:beeper.local")
+        self.fake._add(cid, "Zed", "Zed joined the chat", type=None, senderID="@discordgo_9:beeper.local")
+        self.fake.chats[cid]["lastActivity"] = "2099-01-01T00:00:00.000Z"  # the notice bumped it
+        rows = self.bridge.chat_list("all")["chats"]
+        row = by_title({"chats": rows}, "#general")
+        self.assertEqual(row["preview"], "mistermarvel: hello 2")
+        self.assertEqual(row["updated"], real["timestamp"])
+        titles = [r["title"] for r in rows]
+        self.assertEqual(titles[-1], "#general")  # the notice doesn't move it to the top
+        html = self.bridge.chat_view(row["id"])["html"]
+        self.assertNotIn("joined the chat", html)
+        self.assertNotIn("invited to the chat", html)
+        # Someone typing it is a real message.
+        self.assertFalse(render.is_membership_notice({"type": "TEXT", "text": "Bob joined the chat"}))
+        self.assertTrue(render.is_membership_notice({"text": "Bob changed their profile picture"}))
+
     def test_reaction_previews(self):
         self.assertEqual(render.message_summary({"type": "REACTION", "isHidden": True}), "reacted to a message")
         self.assertEqual(render.message_summary({"type": "REACTION", "text": "👍"}), "reacted 👍")

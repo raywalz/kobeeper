@@ -283,7 +283,7 @@ def chat_row(chat: dict, sid: str) -> dict:
         "unread": unread,
         "marked_unread": bool(chat.get("isMarkedUnread")),
         "mentions": int(chat.get("unreadMentionsCount") or 0),
-        "updated": chat.get("lastActivity"),
+        "updated": chat.get("_activity") or chat.get("lastActivity"),
         "preview": one_line(chat_preview(chat)),
         "pinned": bool(chat.get("isPinned")),
         "muted": bool(chat.get("isMuted")),
@@ -328,8 +328,25 @@ def sort_messages(items: list[dict]) -> list[dict]:
     return sorted((m for m in items if isinstance(m, dict)), key=key)
 
 
+# Membership notices ("ingy joined the chat", "ingy was invited to the chat"). Beeper's
+# bridges add people to their copy of a chat when they first appear (in a Discord channel,
+# when they first speak), so these say nothing about the real chat. Real messages always
+# have a `type`; these don't.
+_MEMBERSHIP = re.compile(
+    r"^.{1,200}? (?:joined|left|rejoined) the (?:chat|room|group)"
+    r"|^.{1,200}? was (?:invited to|removed from|kicked from|banned from|unbanned from) the (?:chat|room|group)"
+    r"|^.{1,200}? (?:changed|set|removed) their (?:display name|name|profile picture|avatar)",
+    re.S)
+
+
+def is_membership_notice(m: dict | None) -> bool:
+    if not isinstance(m, dict) or m.get("type") or m.get("attachments"):
+        return False
+    return bool(_MEMBERSHIP.match(message_text(m)))
+
+
 def visible(m: dict) -> bool:
-    if m.get("isHidden"):
+    if m.get("isHidden") or is_membership_notice(m):
         return False
     return str(m.get("type") or "").upper() != "REACTION"
 

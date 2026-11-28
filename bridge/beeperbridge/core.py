@@ -186,8 +186,30 @@ class Bridge:
         p = chat.get("preview")
         if not isinstance(p, dict) or not p.get("id") or p.get("isDeleted"):
             return
-        if p.get("text") or p.get("attachments") or p.get("type"):
-            return
+        if not (p.get("text") or p.get("attachments") or p.get("type")):
+            self._fill_bare_preview(chat, p)
+        if render.is_membership_notice(chat.get("preview")):
+            self._skip_notices(chat, chat["preview"])
+
+    def _skip_notices(self, chat: dict, notice: dict) -> None:
+        """A membership notice ("ingy joined the chat") as the latest event: show the last
+        real message instead, and order the chat by it, so the notice doesn't bump it."""
+        key = ("real", chat["id"], notice["id"])
+        real = self._full_previews.get(key)
+        if real is None:
+            real = {}
+            try:
+                page = self.client.list_messages(chat["id"])
+                shown = [m for m in render.sort_messages(page.get("items") or []) if render.visible(m)]
+                real = shown[-1] if shown else {}
+            except BeeperError as e:
+                log.info("couldn't look past a membership notice: %s", e)
+            self._full_previews[key] = real
+        chat["preview"] = dict(real) if real else None
+        if real.get("timestamp"):
+            chat["_activity"] = real["timestamp"]
+
+    def _fill_bare_preview(self, chat: dict, p: dict) -> None:
         key = (chat["id"], p["id"])
         full = self._full_previews.get(key)
         if full is None:
@@ -235,7 +257,9 @@ class Bridge:
             rows = [r for r in rows if not r["archived"] and (r["unread"] or r["marked_unread"])]
         elif filter == "archived":
             rows = [r for r in rows if r["archived"]]
-        # Pinned chats first, as in Beeper's inbox; otherwise most recent first.
+        # Pinned chats first, as in Beeper's inbox; otherwise most recent first (by the last
+        # real message: membership notices don't count, see _skip_notices).
+        rows.sort(key=lambda r: r["updated"] or "", reverse=True)
         rows.sort(key=lambda r: not r["pinned"])
         body = {"v": self.list_v, "filter": filter, "chats": rows[:limit], "more": len(rows) > limit,
                 "unread": sum(1 for r in rows if (r["unread"] or r["marked_unread"]) and not r["archived"])}
