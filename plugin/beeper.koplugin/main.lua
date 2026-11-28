@@ -40,9 +40,9 @@ local POLL_LIST = 30 -- seconds between checks of the chat list while it's on sc
 local POLL_CHAT = 15 -- seconds between checks of an open chat
 
 local FILTER_TITLE = {
-    inbox = _("Beeper"),
-    unread = _("Beeper: unread"),
-    archived = _("Beeper: archived"),
+    inbox = _("KOBeeper"),
+    unread = _("KOBeeper: unread"),
+    archived = _("KOBeeper: archived"),
 }
 
 local Beeper = WidgetContainer:extend{
@@ -500,7 +500,7 @@ function Beeper:showListActions()
         }}
     end
     dialog = ButtonDialog:new{
-        title = _("Beeper"),
+        title = _("KOBeeper"),
         buttons = {
             choice("inbox", _("Inbox")),
             choice("unread", _("Unread only")),
