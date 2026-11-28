@@ -1,0 +1,101 @@
+# Bridge API (device-facing)
+
+A small HTTP/JSON API for the KOReader plugin. The bridge holds the Beeper token
+and does all of the Beeper-specific work, so the device only draws what it gets and
+sends back short ids.
+
+- Base path `/v1`. Responses are compact UTF-8 JSON with `content-length`.
+- Auth: `authorization: Bearer <BRIDGE_TOKEN>` on every request when a token is set.
+  The bridge refuses to listen on a non-loopback address without one.
+- Errors: `{"error": "..."}` with 400 (bad input), 401, 404 (unknown chat or image),
+  409 (replying to a message the bridge no longer knows: reopen the chat),
+  413, 502 (Beeper refused), or 503 (Beeper Desktop isn't answering).
+- Chat ids are 8 characters, stable, and kept on disk, so they survive a bridge
+  restart. Message ids are only valid while the bridge runs.
+- Emoji: by default they arrive as their names (`👍` → `(thumbs up)`), since KOReader's fonts have none.
+  Add `emoji=1` to any request when the device has the plugin's Noto Emoji font: emoji then stay as
+  they are, and in `html` each run is wrapped in `<span class="emo">`. Emoji the font lacks still
+  arrive as names (the font's characters are listed in `bridge/beeperbridge/emoji_codepoints.txt`).
+
+## Versions and waiting
+
+The chat list has a counter `v` that goes up when anything a row shows changes
+(the bridge checks Beeper every `POLL` seconds). A chat view has a version `v`, a
+fingerprint of its HTML. The wait endpoints return as soon as what you'd draw
+differs from the `v` you pass, or after `timeout` seconds (max 120) with
+`changed: false`. The plugin always passes `timeout=0`: a quick "changed since?".
+
+## Endpoints
+
+### `GET /v1/health`
+
+`{"ok": true, "list_v": 12, "beeper": "ok" | "down", "notice"?: "...", "version": "0.1.0"}`
+
+### `GET /v1/chats?filter=inbox&limit=30`
+
+`filter`: `inbox` (not archived; the default), `unread`, `archived`, or `all`. Pinned
+chats first, then by latest activity.
+
+```json
+{"v": 7, "filter": "inbox", "unread": 2, "more": false, "chats": [
+  {"id": "md3q74xf", "title": "Family", "network": "WhatsApp", "net": "WA", "group": true,
+   "unread": 3, "marked_unread": false, "mentions": 0, "updated": "2026-11-28T05:41:09.000Z",
+   "preview": "Jo: [voice message]", "pinned": true, "muted": false, "archived": false}]}
+```
+
+`notice` (string) is present while Beeper can't be reached; the list is then the
+last one the bridge saw. Show it prominently.
+
+### `GET /v1/chats/wait?v=7&timeout=0&filter=inbox&limit=30`
+
+The list (as above) plus `changed`.
+
+### `GET /v1/chats/<id>?read=1` and `?before=<cursor>`
+
+One chat, newest page of messages. `read=1` marks it read in Beeper first.
+`before=<older>` returns the page before (its own `html`, `images`, `messages`, `older`).
+
+```json
+{"id": "md3q74xf", "title": "Family", "network": "WhatsApp", "net": "WA", "group": true,
+ "archived": false, "unread": 0, "v": "8a5e2487d914", "can_send": true,
+ "older": "cursor-or-null", "first_unread": "pvehdnug-or-null",
+ "images": ["bjyhe7ky"],
+ "messages": [{"id": "wdmf2bz6", "sender": "Dad", "you": false,
+               "text": "[photo] Photos from the beach yesterday", "image": "bjyhe7ky"}],
+ "html": "<div class=\"day\">Today</div><div class=\"msg\">…</div>"}
+```
+
+The HTML uses these classes (styled by `beeper_threadview.lua`): `day`, `msg`, `me`
+(your own), `pending` (sent, not yet confirmed by the network), `sender`, `quote` (the
+message a reply answers), `att`, `img`, `react`, `more`, `note`. Links:
+
+- `bk:older`: load earlier messages (`older` cursor)
+- `bk:msg:<id>`: a message's name and time; the plugin offers Reply to this
+- `bk:img:<id>`: an image; `<img src="bkimg:<id>">` is swapped by the device for its
+  downloaded copy (`GET /v1/img/<id>`)
+
+`first_unread` is the first message from others that was unread when the chat was
+opened, so the device can open on that page.
+
+### `GET /v1/chats/<id>/wait?v=<v>&timeout=0&read=1`
+
+The chat (as above) plus `changed`. With `read=1`, a change also marks the chat read
+(the device has it on screen).
+
+### `POST /v1/chats/<id>/send`
+
+`{"text": "...", "reply_to": "<message id>"?, "client_msg_id": "<unique per tap>"}`
+
+Returns the chat as it is after sending. Beeper lists a message once the network
+confirms it; until then (up to 2 minutes) it shows at the end as `You · sending…`.
+A retry with the same `client_msg_id` within 10 minutes isn't sent again.
+
+### `POST /v1/chats/<id>/read` · `/unread` · `/archive` · `/unarchive`
+
+`{"ok": true, "v": 8}`. The list reflects the change at once.
+
+### `GET /v1/img/<id>?w=1072`
+
+The image, at most `w` pixels wide, grayscale JPEG (with Pillow or ImageMagick on the
+bridge; otherwise the original). Cached on disk. Only images in a chat the device has
+opened since the bridge started are known.

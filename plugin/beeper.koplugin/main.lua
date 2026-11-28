@@ -1,0 +1,998 @@
+--[[--
+Beeper client for KOReader.
+
+Shows your Beeper chats (WhatsApp, Signal, iMessage, …) from a KOBeeper bridge
+and lets you read and answer them. The bridge holds the Beeper token and does
+all the Beeper-specific work; this plugin draws what it gets.
+
+Much of it comes from T3 KOde (staying connected, the full-screen view, the
+text box, background checks), reshaped for chats.
+
+@module koplugin.beeper
+--]]
+
+local ButtonDialog = require("ui/widget/buttondialog")
+local ConfirmBox = require("ui/widget/confirmbox")
+local DataStorage = require("datastorage")
+local Device = require("device")
+local Dispatcher = require("dispatcher")
+local ImageViewer = require("ui/widget/imageviewer")
+local InfoMessage = require("ui/widget/infomessage")
+local InputDialog = require("ui/widget/inputdialog")
+local LuaSettings = require("luasettings")
+local Menu = require("ui/widget/menu")
+local NetworkMgr = require("ui/network/manager")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local lfs = require("libs/libkoreader-lfs")
+local logger = require("logger")
+local socket = require("socket")
+local _ = require("gettext")
+local T = require("ffi/util").template
+
+local Api = require("beeper_api")
+local Gestures = require("beeper_gestures")
+local ThreadView = require("beeper_threadview")
+
+local MODULES = { "beeper_api", "beeper_gestures", "beeper_threadview" }
+local LIST_LIMIT = 30
+local POLL_LIST = 30 -- seconds between checks of the chat list while it's on screen
+local POLL_CHAT = 15 -- seconds between checks of an open chat
+
+local FILTER_TITLE = {
+    inbox = _("Beeper"),
+    unread = _("Beeper: unread"),
+    archived = _("Beeper: archived"),
+}
+
+local Beeper = WidgetContainer:extend{
+    name = "beeper",
+    is_doc_only = false,
+}
+
+local bridge_api -- the plugin's Api (set by Beeper:makeApi), to check the bridge answers
+
+-- ---------------------------------------------------------------------------
+-- setup
+
+function Beeper:init()
+    self.settings = LuaSettings:open(DataStorage:getSettingsDir() .. "/beeper.lua")
+    self.drafts = self.drafts or {}
+    if self:emojiPictures() then self:setupEmojiFont() end
+    self:makeApi()
+    Dispatcher:registerAction("beeper_open", {
+        category = "none", event = "BeeperOpen", title = _("KOBeeper chats"), general = true,
+    })
+    Dispatcher:registerAction("beeper_reload", {
+        category = "none", event = "BeeperReload", title = _("Reload KOBeeper"), general = true,
+    })
+    self.ui.menu:registerToMainMenu(self)
+end
+
+function Beeper:makeApi()
+    self.api = Api.new(self.settings:readSetting("bridge_url"), self.settings:readSetting("bridge_token"),
+        { emoji = self:emojiPictures() and 1 or nil })
+    bridge_api = self.api
+end
+
+--- Emoji as pictures (the bundled Noto Emoji font) rather than names (on unless turned off).
+function Beeper:emojiPictures()
+    return self.settings:nilOrTrue("emoji_pictures")
+end
+
+local EMOJI_FONT = "NotoEmoji-Regular.ttf"
+
+--- Make the bundled emoji font available: to KOReader's own text (lists, dialogs) as a
+--- fallback font, and to the chat view's HTML as a file next to the images.
+function Beeper:setupEmojiFont()
+    local dir = self.path or ""
+    if dir:sub(1, 1) ~= "/" then dir = lfs.currentdir() .. "/" .. dir end
+    local font = dir .. "/" .. EMOJI_FONT
+    if lfs.attributes(font, "mode") ~= "file" then return end
+    local ok, Font = pcall(require, "ui/font")
+    if ok and type(Font.fallbacks) == "table" then
+        -- Font:getFace looks in KOReader's fonts folder (fontdir/<name>); climbing out of it
+        -- reaches this absolute path from wherever that folder is.
+        local name = string.rep("../", 24) .. font:sub(2)
+        local present, at = false, #Font.fallbacks + 1
+        for i, f in ipairs(Font.fallbacks) do
+            if f == name then present = true end
+            if f == "freefont/FreeSans.ttf" and at > i then at = i end
+        end
+        if not present then
+            table.insert(Font.fallbacks, at, name)
+            -- Faces already in use keep their list of fallbacks: make them look again.
+            for _k, face in pairs(Font.faces or {}) do face.fallbacks = nil end
+        end
+    end
+    self.emoji_font_path = font
+end
+
+--- The chat view's stylesheet loads the font from the folder its images are in.
+function Beeper:placeEmojiFont(dir)
+    local src = self.emoji_font_path
+    if not src then return end
+    local dest = dir .. "/kobeeper-emoji.ttf"
+    if lfs.attributes(dest, "size") == lfs.attributes(src, "size") then return end
+    local fin = io.open(src, "rb")
+    local fout = fin and io.open(dest .. ".part", "wb")
+    if fout then
+        fout:write(fin:read("*a"))
+        fout:close()
+        os.rename(dest .. ".part", dest)
+    end
+    if fin then fin:close() end
+end
+
+-- Near the top of the Tools tab (after T3 KOde, if it's there), in both the file browser
+-- and the reader. Done once per process.
+local function placeInTools()
+    for _i, name in ipairs({ "ui/elements/filemanager_menu_order", "ui/elements/reader_menu_order" }) do
+        local ok, order = pcall(require, name)
+        if ok and type(order) == "table" and type(order.tools) == "table" then
+            local present, after = false, 0
+            for j, id in ipairs(order.tools) do
+                if id == "beeper" then present = true end
+                if id == "t3" then after = j end
+            end
+            if not present then table.insert(order.tools, after + 1, "beeper") end
+        end
+    end
+end
+
+function Beeper:addToMainMenu(menu_items)
+    placeInTools()
+    menu_items.beeper = {
+        text = _("KOBeeper"),
+        callback = function() self:onBeeperOpen() end,
+    }
+end
+
+--- Opening a chat marks it read in Beeper (on unless turned off).
+function Beeper:markReadOnOpen()
+    return self.settings:nilOrTrue("mark_read")
+end
+
+function Beeper:showSettings()
+    local dialog
+    local function reopen()
+        UIManager:close(dialog)
+        self:showSettings()
+    end
+    local url = self.settings:readSetting("bridge_url")
+    local token = self.settings:readSetting("bridge_token")
+    dialog = ButtonDialog:new{
+        title = _("KOBeeper settings"),
+        buttons = {
+            {{
+                text = self:markReadOnOpen() and _("Opening a chat marks it read: on")
+                    or _("Opening a chat marks it read: off"),
+                callback = function()
+                    self.settings:saveSetting("mark_read", not self:markReadOnOpen())
+                    self.settings:flush()
+                    reopen()
+                end,
+            }},
+            {{
+                text = self:emojiPictures() and _("Emoji: pictures") or _("Emoji: names, like (thumbs up)"),
+                callback = function()
+                    self.settings:saveSetting("emoji_pictures", not self:emojiPictures())
+                    self.settings:flush()
+                    if self:emojiPictures() then self:setupEmojiFont() end
+                    self:makeApi()
+                    reopen()
+                end,
+            }},
+            {{
+                text = T(_("Bridge address: %1"), (url and url ~= "") and url or _("not set")),
+                callback = function()
+                    UIManager:close(dialog)
+                    self:editSetting("bridge_url", _("Bridge address"), "http://100.64.0.1:8788", false)
+                end,
+            }},
+            {{
+                text = T(_("Bridge token: %1"), (token and token ~= "") and _("set") or _("not set")),
+                callback = function()
+                    UIManager:close(dialog)
+                    self:editSetting("bridge_token", _("Bridge token"), "", true)
+                end,
+            }},
+            {{ text = _("Close"), callback = function() UIManager:close(dialog) end }},
+        },
+    }
+    UIManager:show(dialog)
+end
+
+function Beeper:editSetting(key, title, hint, secret)
+    local dialog
+    dialog = InputDialog:new{
+        title = title,
+        input = self.settings:readSetting(key) or "",
+        input_hint = hint,
+        text_type = secret and "password" or nil,
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            {
+                text = _("Save"),
+                is_enter_default = true,
+                callback = function()
+                    local value = dialog:getInputText():gsub("^%s+", ""):gsub("%s+$", "")
+                    self.settings:saveSetting(key, value)
+                    self.settings:flush()
+                    self:makeApi()
+                    UIManager:close(dialog)
+                end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+-- ---------------------------------------------------------------------------
+-- helpers
+
+local function notify(text, timeout)
+    UIManager:show(InfoMessage:new{ text = text, timeout = timeout or 4 })
+end
+
+local function str(v)
+    return type(v) == "string" and v or nil
+end
+
+-- Staying connected. KOReader turns Wi-Fi off before the Kobo sleeps and, unless its
+-- "Restore Wi-Fi connection on resume" is on, leaves it off on waking. So a request
+-- turns Wi-Fi back on first, and waking up with Beeper open reconnects (onResume).
+
+local function offline()
+    return Device:hasWifiToggle() and not NetworkMgr:isConnected()
+end
+
+--- Blocking, like the requests themselves: turn Wi-Fi on and wait up to 30 s for an
+--- address, then up to 20 s for the bridge. Returns true once connected.
+local function ensureConnected()
+    if not offline() then return true end
+    local msg = InfoMessage:new{ text = _("Wi-Fi is off. Reconnecting…"), dismissable = false }
+    UIManager:show(msg)
+    UIManager:forceRePaint()
+    if not NetworkMgr.pending_connection then
+        local ok, err = pcall(NetworkMgr.enableWifi, NetworkMgr, nil, false)
+        if not ok then logger.warn("beeper: enabling Wi-Fi failed", err) end
+    end
+    local deadline = os.time() + 30
+    while not NetworkMgr:isConnected() and os.time() < deadline do socket.sleep(0.25) end
+    local connected = NetworkMgr:isConnected()
+    if connected and bridge_api then
+        deadline = os.time() + 20
+        while not bridge_api:health() and os.time() < deadline do socket.sleep(1) end
+    end
+    UIManager:close(msg)
+    logger.info("beeper: reconnected:", connected)
+    return connected
+end
+
+--- Run fn while showing a short "working" message, so a slow call doesn't look like a freeze.
+--- Every call to the bridge goes through here, so this is also where Wi-Fi comes back on.
+local function withBusy(text, fn)
+    if not ensureConnected() then
+        return false, _("Couldn't connect to Wi-Fi. Check it's on and in range, then try again.")
+    end
+    local msg = InfoMessage:new{ text = text, dismissable = false }
+    UIManager:show(msg)
+    UIManager:forceRePaint()
+    local ok, a, b, c = pcall(fn)
+    UIManager:close(msg)
+    if not ok then
+        logger.err("beeper:", a)
+        return false, tostring(a)
+    end
+    return a, b, c
+end
+
+local utc_offset
+local function parseIso(s)
+    if type(s) ~= "string" then return nil end
+    local y, mo, d, h, mi, sec = s:match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
+    if not y then return nil end
+    if not utc_offset then
+        local now = os.time()
+        utc_offset = os.difftime(now, os.time(os.date("!*t", now)))
+    end
+    return os.time{ year = y, month = mo, day = d, hour = h, min = mi, sec = sec } + utc_offset
+end
+
+--- "now", "5m", "3h", "Tue", "12 Nov": how long ago, short enough for the list's right edge.
+local function ago(iso)
+    local t = parseIso(iso)
+    if not t then return "" end
+    local s = os.difftime(os.time(), t)
+    if s < 60 then return _("now") end
+    if s < 3600 then return T(_("%1m"), math.floor(s / 60)) end
+    if s < 86400 then return T(_("%1h"), math.floor(s / 3600)) end
+    if s < 6 * 86400 then return os.date("%a", t) end
+    return (os.date("%d %b", t):gsub("^0", ""))
+end
+
+-- ---------------------------------------------------------------------------
+-- the chat list
+
+function Beeper:onBeeperOpen()
+    self:showList(self.filter or "inbox")
+    return true
+end
+
+--- Woken up with Beeper open: if KOReader isn't bringing Wi-Fi back itself, turn it on.
+--- The open chat or list then refreshes (onNetworkConnected).
+function Beeper:onResume()
+    if not (self.viewer or self.list) then return end
+    UIManager:scheduleIn(2, function()
+        if not (self.viewer or self.list) or not offline() then return end
+        if NetworkMgr:isWifiOn() or NetworkMgr.pending_connection then return end
+        logger.info("beeper: woke with Wi-Fi off, reconnecting")
+        NetworkMgr:turnOnWifiAndWaitForConnection(function() end)
+    end)
+end
+
+--- Wi-Fi is back: check the open chat or list now rather than at the next poll.
+function Beeper:onNetworkConnected()
+    local poll = self.viewer and self.chat_poll or (not self.viewer and self.list_poll)
+    if poll then
+        UIManager:unschedule(poll)
+        UIManager:scheduleIn(3, poll)
+    end
+end
+
+function Beeper:listItems(body)
+    local items = {}
+    if str(body.notice) then
+        table.insert(items, { text = "! " .. str(body.notice), bold = true })
+    end
+    for _i, c in ipairs(body.chats or {}) do
+        local unread = (tonumber(c.unread) or 0) > 0 or c.marked_unread == true
+        local title = str(c.title) or _("Untitled chat")
+        if c.pinned == true then title = "▪ " .. title end
+        local preview = str(c.preview)
+        local count = tonumber(c.unread) or 0
+        local right = {}
+        if count > 0 then table.insert(right, tostring(count)) end
+        if str(c.net) and c.net ~= "" then table.insert(right, c.net) end
+        table.insert(right, ago(c.updated))
+        table.insert(items, {
+            text = (unread and "● " or "    ") .. title .. (preview and preview ~= "" and ("  —  " .. preview) or ""),
+            mandatory = table.concat(right, " · "),
+            bold = unread and c.muted ~= true,
+            dim = c.muted == true or nil,
+            callback = function() self:openChat(c.id) end,
+            hold_callback = function() self:chatActions(c) end,
+        })
+    end
+    if #items == 0 or (#items == 1 and str(body.notice)) then
+        table.insert(items, { text = body.filter == "unread" and _("No unread chats.")
+            or body.filter == "archived" and _("No archived chats.") or _("No chats yet.") })
+    end
+    if body.more == true then
+        table.insert(items, {
+            text = _("More chats…"),
+            callback = function()
+                self.list.params.limit = self.list.params.limit + LIST_LIMIT
+                pcall(function() self:refreshList(true) end)
+            end,
+        })
+    end
+    return items
+end
+
+function Beeper:listTitle(body)
+    local title = FILTER_TITLE[body.filter] or FILTER_TITLE.inbox
+    local unread = tonumber(body.unread) or 0
+    if body.filter == "inbox" and unread > 0 then title = T(_("%1 (%2 unread)"), title, unread) end
+    return title
+end
+
+function Beeper:showList(filter)
+    filter = filter or "inbox"
+    self.filter = filter
+    local params = { filter = filter, limit = LIST_LIMIT }
+    local ok, body = withBusy(_("Loading chats…"), function()
+        return self.api:chats(params.filter, params.limit)
+    end)
+    if not ok then
+        -- With no list there's no menu button, so offer the settings here; a wrong
+        -- bridge address or token is the usual cause.
+        UIManager:show(ConfirmBox:new{
+            text = body,
+            ok_text = _("Settings"),
+            ok_callback = function() self:showSettings() end,
+        })
+        return
+    end
+    if self.list then self:closeList() end
+    local menu
+    menu = Menu:new{
+        title = self:listTitle(body),
+        item_table = self:listItems(body),
+        is_popout = false,
+        is_borderless = true,
+        covers_fullscreen = true,
+        title_bar_left_icon = "appbar.menu",
+        close_callback = function()
+            if self.list and self.list.menu == menu then self:closeList() end
+        end,
+    }
+    -- Keep the list open underneath a chat instead of closing on tap.
+    menu.onMenuSelect = function(_menu, item)
+        if item.callback then item.callback() end
+        return true
+    end
+    menu.onMenuHold = function(_menu, item)
+        if item.hold_callback then item.hold_callback() end
+        return true
+    end
+    menu.onLeftButtonTap = function() self:showListActions() end
+    Gestures.attach(menu)
+    self.list = { menu = menu, v = body.v, params = params }
+    UIManager:show(menu)
+    self:scheduleListPoll()
+end
+
+function Beeper:closeList()
+    local list = self.list
+    self.list = nil
+    if self.list_poll then
+        UIManager:unschedule(self.list_poll)
+        self.list_poll = nil
+    end
+    if list then UIManager:close(list.menu) end
+end
+
+function Beeper:refreshList(force)
+    local list = self.list
+    if not list then return end
+    local ok, body
+    if force then
+        ok, body = self.api:chats(list.params.filter, list.params.limit)
+    else
+        ok, body = self.api:listChangedSince(list.v, list.params.filter, list.params.limit)
+        if ok and body.changed ~= true then return end
+    end
+    if not ok or self.list ~= list then return end
+    list.v = body.v
+    local menu = list.menu
+    local first = ((menu.page or 1) - 1) * (menu.perpage or 1) + 1
+    menu:switchItemTable(self:listTitle(body), self:listItems(body), first)
+end
+
+--- Coming back to the list: reload it in full, so the chat just read loses its dot
+--- and the times are current.
+function Beeper:refreshListOnReturn()
+    if not self.list or not NetworkMgr:isConnected() then return end
+    pcall(function() self:refreshList(true) end)
+    self:scheduleListPoll()
+end
+
+function Beeper:scheduleListPoll()
+    if self.list_poll then UIManager:unschedule(self.list_poll) end
+    self.list_poll = function()
+        self.list_poll = nil
+        if not self.list then return end
+        -- Don't redraw the list while a chat is open on top of it.
+        if not self.viewer and not self.typing and NetworkMgr:isConnected() then
+            pcall(function() self:refreshList(false) end)
+        end
+        self:scheduleListPoll()
+    end
+    UIManager:scheduleIn(POLL_LIST, self.list_poll)
+end
+
+--- The list's menu button: which chats to show, settings, reload.
+function Beeper:showListActions()
+    local dialog
+    local function choice(filter, label)
+        return {{
+            text = (self.filter == filter and "● " or "○ ") .. label,
+            callback = function()
+                UIManager:close(dialog)
+                if self.filter ~= filter then self:showList(filter) end
+            end,
+        }}
+    end
+    dialog = ButtonDialog:new{
+        title = _("Beeper"),
+        buttons = {
+            choice("inbox", _("Inbox")),
+            choice("unread", _("Unread only")),
+            choice("archived", _("Archived")),
+            {{ text = _("Settings"), callback = function()
+                UIManager:close(dialog)
+                self:showSettings()
+            end }},
+            {{ text = _("Reload KOBeeper"), callback = function()
+                UIManager:close(dialog)
+                self:reloadPlugin()
+            end }},
+            {{ text = _("Close"), callback = function() UIManager:close(dialog) end }},
+        },
+    }
+    UIManager:show(dialog)
+end
+
+--- Hold a chat (in the list, or the title of an open one): mark read or unread, archive.
+--- `in_chat`: from an open chat, which closes after archiving or marking unread.
+function Beeper:chatActions(c, in_chat)
+    local dialog
+    local unread = (tonumber(c.unread) or 0) > 0 or c.marked_unread == true
+    local function run(action, busy)
+        UIManager:close(dialog)
+        local ok, err = withBusy(busy, function() return self.api:chatAction(c.id, action) end)
+        if not ok then
+            notify(err)
+            return
+        end
+        if in_chat and (action == "unread" or action == "archive") and self.viewer then
+            self.viewer:onClose() -- back to the list, which refreshes on the way
+        else
+            pcall(function() self:refreshList(true) end)
+        end
+    end
+    local rows = {}
+    if unread then
+        table.insert(rows, {{ text = _("Mark read"), callback = function() run("read", _("Marking read…")) end }})
+    else
+        table.insert(rows, {{ text = _("Mark unread"), callback = function() run("unread", _("Marking unread…")) end }})
+    end
+    if c.archived == true then
+        table.insert(rows, {{ text = _("Move to inbox"), callback = function() run("unarchive", _("Moving…")) end }})
+    else
+        table.insert(rows, {{ text = _("Archive"), callback = function() run("archive", _("Archiving…")) end }})
+    end
+    if in_chat then
+        table.insert(rows, {{ text = _("Reload KOBeeper"), callback = function()
+            UIManager:close(dialog)
+            self:reloadPlugin()
+        end }})
+    end
+    table.insert(rows, {{ text = _("Cancel"), callback = function() UIManager:close(dialog) end }})
+    dialog = ButtonDialog:new{ title = str(c.title) or _("Chat"), buttons = rows }
+    UIManager:show(dialog)
+end
+
+-- ---------------------------------------------------------------------------
+-- images
+
+local function imageDir()
+    local dir = DataStorage:getDataDir() .. "/cache/beeper-images"
+    if not lfs.attributes(dir, "mode") then
+        lfs.mkdir(DataStorage:getDataDir() .. "/cache")
+        lfs.mkdir(dir)
+    end
+    return dir
+end
+
+-- KOReader's image widgets go by file extension, so cached images keep one.
+local IMAGE_EXTS = { "jpg", "png", "gif", "webp" }
+local EXT_FOR_TYPE = { ["image/png"] = "png", ["image/jpeg"] = "jpg", ["image/gif"] = "gif",
+                       ["image/webp"] = "webp" }
+
+local function cachedImage(dir, id)
+    for _i, ext in ipairs(IMAGE_EXTS) do
+        local name = id .. "." .. ext
+        if lfs.attributes(dir .. "/" .. name, "mode") == "file" then return name end
+    end
+end
+
+--- Download the images in `ids` that aren't cached yet (sized to the screen by the bridge).
+--- Returns { [id] = file name in imageDir() } for the ones available.
+function Beeper:fetchImages(ids)
+    local have = {}
+    local dir = imageDir()
+    self.image_failed = self.image_failed or {}
+    local missing = {}
+    for _i, id in ipairs(ids) do
+        id = str(id)
+        if id and id:match("^%w+$") then
+            local name = cachedImage(dir, id)
+            if name then
+                have[id] = name
+            elseif not self.image_failed[id] then
+                table.insert(missing, id)
+            end
+        end
+    end
+    if #missing == 0 then return have end
+    withBusy(_("Loading images…"), function()
+        for _i, id in ipairs(missing) do
+            have[id] = self:downloadImage(id)
+        end
+    end)
+    return have
+end
+
+--- Fetch one image into the cache; returns its file name, or nil.
+function Beeper:downloadImage(id)
+    local dir = imageDir()
+    local tmp = dir .. "/" .. id .. ".download"
+    local ok, ctype = self.api:download("/v1/img/" .. id, { w = Device.screen:getWidth() }, tmp)
+    local ext = ok and EXT_FOR_TYPE[(tostring(ctype or "")):match("^[^;%s]+")]
+    if not ext then
+        os.remove(tmp)
+        logger.warn("beeper: image", id, ok and ("unsupported type " .. tostring(ctype)) or ctype)
+        self.image_failed = self.image_failed or {}
+        self.image_failed[id] = true -- don't retry on every redraw
+        return nil
+    end
+    os.rename(tmp, dir .. "/" .. id .. "." .. ext)
+    return id .. "." .. ext
+end
+
+function Beeper:showImage(id)
+    local dir = imageDir()
+    local name = cachedImage(dir, id)
+    if not name then
+        local _ok, fetched = withBusy(_("Loading image…"), function() return true, self:downloadImage(id) end)
+        name = fetched
+    end
+    if not name then
+        notify(_("Couldn't load this image."))
+        return
+    end
+    UIManager:show(ImageViewer:new{ file = dir .. "/" .. name, fullscreen = true, with_title_bar = false })
+end
+
+--- Swap the bridge's image references for downloaded copies, or a placeholder.
+local function placeImages(html, have)
+    return (html:gsub('<div class="img"><a href="bk:img:(%w+)"><img([^>]*)/></a></div>', function(id, attrs)
+        if have[id] then
+            attrs = attrs:gsub('src="bkimg:%w+"', 'src="' .. have[id] .. '"')
+            return '<div class="img"><a href="bk:img:' .. id .. '"><img' .. attrs .. '/></a></div>'
+        end
+        local alt = attrs:match('alt="([^"]*)"') or ""
+        return '<p class="att">[' .. (alt ~= "" and alt or "image") .. ']</p>'
+    end))
+end
+
+-- ---------------------------------------------------------------------------
+-- one chat
+
+local OLDER_LINK = '<div class="more"><a href="bk:older">Earlier messages</a></div>'
+
+--- `b` after `a`, without repeating the day heading `a` ends in.
+local function joinChunks(a, b)
+    local last
+    for day in a:gmatch('<div class="day">(.-)</div>') do last = day end
+    local first = b:match('^<div class="day">(.-)</div>')
+    if last and first == last then
+        b = b:sub(#('<div class="day">' .. first .. '</div>') + 1)
+    end
+    return a .. b
+end
+
+--- Earlier pages loaded for the open chat: { id, older = cursor, chunks = { oldest first } }.
+function Beeper:earlierFor(id)
+    if not self.earlier or self.earlier.id ~= id then
+        self.earlier = { id = id, chunks = {} }
+    end
+    return self.earlier
+end
+
+--- The chat as HTML, earlier pages first, and every image id and message in it.
+function Beeper:composeChat(view)
+    local earlier = self:earlierFor(view.id)
+    local parts = {}
+    for _i, chunk in ipairs(earlier.chunks) do table.insert(parts, chunk) end
+    table.insert(parts, view)
+    local html, images, messages = "", {}, {}
+    for i, part in ipairs(parts) do
+        local h = str(part.html) or ""
+        if i > 1 then h = h:gsub(OLDER_LINK, "", 1) end -- only the oldest page links further back
+        if i == 1 and #parts > 1 and not earlier.older then h = h:gsub(OLDER_LINK, "", 1) end
+        html = joinChunks(html, h)
+        for _j, id in ipairs(part.images or {}) do table.insert(images, id) end
+        for _j, m in ipairs(part.messages or {}) do messages[m.id] = m end
+    end
+    return html, images, messages
+end
+
+function Beeper:openChat(id)
+    local ok, view = withBusy(_("Loading…"), function()
+        return self.api:chat(id, { read = self:markReadOnOpen() and 1 or nil })
+    end)
+    if not ok then
+        notify(view)
+        return
+    end
+    self.earlier = nil
+    self:showChat(view)
+end
+
+--- Where a chat opens: on the page with the first message `view` has that `old` didn't
+--- (after sending, or when something arrives), else the first unread one, else the last.
+--- Paging is a screen at a time, so "the end" can be a page with one line on it.
+local function anchorMessage(view, old)
+    local list = view.messages or {}
+    if old then
+        local seen = {}
+        for _i, m in ipairs(old.messages or {}) do seen[m.id] = true end
+        for _i, m in ipairs(list) do
+            if not seen[m.id] then return m.id end
+        end
+    end
+    if not old and str(view.first_unread) then return view.first_unread end
+    return list[#list] and list[#list].id
+end
+
+--- opts: update (redraw of the open chat), page (open on it), bottom (go to what's new).
+function Beeper:showChat(view, opts)
+    opts = opts or {}
+    local old = self.viewer
+    self.viewer = nil
+    local page = opts.page
+    if not page and opts.update and not opts.bottom and old and not old:atLastPage() then
+        page = old:currentPage() -- reading further up: stay put
+    end
+    local anchor = not page and anchorMessage(view, opts.update and self.view or nil) or nil
+    local html, images, messages = self:composeChat(view)
+    self.messages = messages
+    self:placeEmojiFont(imageDir())
+    local viewer
+    viewer = ThreadView:new{
+        title = str(view.title) or _("Chat"),
+        html = placeImages(html, self:fetchImages(images)),
+        resource_dir = imageDir(),
+        buttons = {{
+            { text = _("Close"), callback = function() viewer:onClose() end },
+            {
+                text = view.can_send == false and _("Read only") or _("Reply"),
+                enabled = view.can_send ~= false,
+                callback = function() self:typeReply(view) end,
+            },
+        }},
+        start_page = page,
+        anchor_uri = anchor and ("bk:msg:" .. anchor) or nil,
+        start_at_bottom = true,
+        wide_links = { ["bk:older"] = true },
+        refresh = (opts.update and old) and "ui" or "full",
+        title_hold_callback = function() self:chatActions(view, true) end,
+        link_callback = function(uri)
+            if uri == "bk:older" then
+                return UIManager:nextTick(function() self:loadEarlier(view) end)
+            end
+            local image = uri:match("^bk:img:(%w+)$")
+            if image then return self:showImage(image) end
+            local msg = uri:match("^bk:msg:(%w+)$")
+            if msg and self.messages[msg] then return self:messageActions(view, self.messages[msg]) end
+        end,
+        close_callback = function()
+            if self.viewer == viewer then
+                self:stopChatPoll()
+                self.viewer, self.view, self.earlier = nil, nil, nil
+                self:refreshListOnReturn()
+            end
+        end,
+    }
+    Gestures.attach(viewer)
+    self.viewer = viewer
+    self.view = view
+    -- Show the new view before closing the old one, so nothing underneath flashes through.
+    UIManager:show(viewer)
+    if old then UIManager:close(old) end
+    self:scheduleChatPoll()
+end
+
+function Beeper:loadEarlier(view)
+    local earlier = self:earlierFor(view.id)
+    local cursor = #earlier.chunks > 0 and earlier.older or view.older
+    if not str(cursor) then return end
+    local ok, chunk = withBusy(_("Loading earlier messages…"), function()
+        return self.api:chat(view.id, { before = cursor })
+    end)
+    if not ok then
+        notify(chunk)
+        return
+    end
+    table.insert(earlier.chunks, 1, chunk)
+    earlier.older = str(chunk.older)
+    -- Open at the top of what just loaded, to read down into what was already there.
+    self:showChat(self.view or view, { update = true, page = 1 })
+end
+
+function Beeper:stopChatPoll()
+    if self.chat_poll then
+        UIManager:unschedule(self.chat_poll)
+        self.chat_poll = nil
+    end
+end
+
+function Beeper:scheduleChatPoll()
+    self:stopChatPoll()
+    local view = self.view
+    if not view then return end
+    self.chat_poll = function()
+        self.chat_poll = nil
+        if self.view ~= view then return end
+        if NetworkMgr:isConnected() then
+            local ok, body = self.api:chatChangedSince(view.id, view.v, self:markReadOnOpen())
+            if self.view ~= view then return end
+            if ok and body.changed == true then
+                if self.typing then
+                    -- Don't draw over the text box; show it when the box closes.
+                    self.held_view = body
+                    view.v = body.v
+                else
+                    self:showChat(body, { update = true })
+                    return
+                end
+            end
+        end
+        self:scheduleChatPoll()
+    end
+    UIManager:scheduleIn(POLL_CHAT, self.chat_poll)
+end
+
+--- Tap a message's name or time: reply to it, or see its photo.
+function Beeper:messageActions(view, m)
+    local dialog
+    local rows = {}
+    if view.can_send ~= false then
+        table.insert(rows, {{ text = _("Reply to this"), callback = function()
+            UIManager:close(dialog)
+            self:typeReply(view, m)
+        end }})
+    end
+    if str(m.image) then
+        table.insert(rows, {{ text = _("View photo"), callback = function()
+            UIManager:close(dialog)
+            self:showImage(m.image)
+        end }})
+    end
+    table.insert(rows, {{ text = _("Cancel"), callback = function() UIManager:close(dialog) end }})
+    local who = str(m.sender) and m.sender ~= "" and (m.sender .. ": ") or ""
+    dialog = ButtonDialog:new{ title = who .. (str(m.text) or ""), buttons = rows }
+    UIManager:show(dialog)
+end
+
+-- ---------------------------------------------------------------------------
+-- replying
+
+--- `reply_to`: a message row ({id, sender, text}) to answer, or nil.
+--- `initial`: text to start with (after a failed send); else this chat's unsent draft.
+function Beeper:typeReply(view, reply_to, initial)
+    local draft_key = view.id .. (reply_to and (":" .. reply_to.id) or "")
+    local title = reply_to and T(_("Reply to %1"), str(reply_to.sender) ~= "" and reply_to.sender or _("message"))
+        or T(_("Message %1"), str(view.title) or "")
+    self:compose{
+        title = title,
+        description = reply_to and ("“" .. (str(reply_to.text) or "") .. "”") or nil,
+        input = initial or self.drafts[draft_key],
+        send_text = _("Send"),
+        on_close = function(text, sent)
+            -- Typing on an e-reader is slow: never lose what was typed.
+            self.drafts[draft_key] = (not sent and text:match("%S")) and text or nil
+        end,
+        on_send = function(text) self:sendMessage(view, text, reply_to) end,
+    }
+end
+
+function Beeper:sendMessage(view, text, reply_to)
+    local ok, result = withBusy(_("Sending…"), function()
+        return self.api:send(view.id, text, reply_to and reply_to.id or nil)
+    end)
+    if ok then
+        self:showChat(result, { update = true, bottom = true })
+        return
+    end
+    UIManager:show(ConfirmBox:new{
+        text = T(_("Couldn't send: %1"), result),
+        ok_text = _("Edit and retry"),
+        cancel_text = _("Keep as draft"),
+        ok_callback = function() self:typeReply(view, reply_to, text) end,
+        cancel_callback = function()
+            self.drafts[view.id .. (reply_to and (":" .. reply_to.id) or "")] = text
+        end,
+    })
+end
+
+--- A text box that fills the screen (full width, down to the keyboard). The chat behind it
+--- is held still while it's open (background checks don't redraw over it).
+function Beeper:compose(o)
+    local dialog
+    local function send()
+        local text = dialog:getInputText()
+        if not text:match("%S") then return end
+        dialog._bk_sent = true
+        UIManager:close(dialog)
+        o.on_send(text)
+    end
+    dialog = InputDialog:new{
+        title = o.title,
+        description = o.description,
+        input = o.input or "",
+        input_hint = o.hint,
+        allow_newline = true,
+        width = Device.screen:getWidth(),
+        use_available_height = true,
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = o.send_text, is_enter_default = true, callback = send },
+        }},
+    }
+    dialog.onCloseWidget = function(d)
+        if o.on_close then o.on_close(d:getInputText(), d._bk_sent) end
+        InputDialog.onCloseWidget(d)
+        self:endTyping(d._bk_sent)
+    end
+    self.typing = true
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+--- The text box closed: show any chat update that arrived while it was open.
+--- `sent`: the caller shows the result of sending, which is newer, so drop the held one.
+function Beeper:endTyping(sent)
+    self.typing = false
+    local held = self.held_view
+    self.held_view = nil
+    if sent or not held then return end
+    UIManager:nextTick(function()
+        if self.view and held.id == self.view.id and not self.typing then
+            self:showChat(held, { update = true })
+        end
+    end)
+end
+
+-- ---------------------------------------------------------------------------
+-- reloading
+
+function Beeper:onBeeperReload()
+    self:reloadPlugin()
+    return true
+end
+
+--- Load the plugin's code again (after new files were copied over) without restarting
+--- KOReader, then reopen the list and chat that were open. If the new code doesn't load,
+--- the old code keeps running.
+function Beeper:reloadPlugin()
+    local had_list = self.list ~= nil
+    local filter = self.filter
+    local reopen_chat = self.view and self.view.id
+    self:stopChatPoll()
+    local viewer = self.viewer
+    self.viewer, self.view, self.earlier = nil, nil, nil
+    if viewer then UIManager:close(viewer) end -- UIManager:close doesn't run close callbacks
+    self:closeList()
+
+    local saved = {}
+    for _i, name in ipairs(MODULES) do
+        saved[name] = package.loaded[name]
+        package.loaded[name] = nil
+    end
+    local ok, new = pcall(dofile, self.path .. "/main.lua")
+    if ok and type(new) == "table" then
+        local class = getmetatable(self)
+        for k, v in pairs(new) do
+            if k ~= "__index" then class[k] = v end
+        end
+        if self:emojiPictures() then self:setupEmojiFont() end
+        self:makeApi()
+        logger.info("beeper: plugin reloaded")
+    else
+        for name, mod in pairs(saved) do package.loaded[name] = mod end
+        logger.err("beeper: reload failed", new)
+    end
+
+    UIManager:nextTick(function()
+        if had_list then self:showList(filter) end
+        if reopen_chat then self:openChat(reopen_chat) end
+        if ok and type(new) == "table" then
+            notify(_("KOBeeper reloaded."), 2)
+        else
+            notify(T(_("Couldn't reload KOBeeper; still running the old version.\n%1"), tostring(new)), 10)
+        end
+    end)
+end
+
+function Beeper:onCloseWidget()
+    self:stopChatPoll()
+    if self.list_poll then UIManager:unschedule(self.list_poll) end
+end
+
+return Beeper

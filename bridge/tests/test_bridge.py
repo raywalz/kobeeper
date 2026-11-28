@@ -1,0 +1,571 @@
+"""Bridge tests against an in-memory Beeper. Run: python3 -m unittest discover -s tests (from bridge/)."""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from beeperbridge import render
+from beeperbridge.beeper import BeeperError
+from beeperbridge.core import Bridge, BridgeError
+from beeperbridge.demo import DemoBeeper, _png
+from beeperbridge.images import Images, asset_url
+from beeperbridge.install import InstallError, install, write_settings
+from beeperbridge.server import serve
+
+
+class FakeBeeper(DemoBeeper):
+    """The demo's chats, with sends recorded and delivered at once, and failures on demand."""
+
+    def __init__(self):
+        super().__init__(reply_delay=0)
+        self.sent = []
+        self.down = False
+        self.serve_calls = 0
+
+    def _check(self):
+        if self.down:
+            raise BeeperError("down", "Beeper Desktop isn't answering")
+
+    def list_chats(self, limit=50, cursor=None, direction=None):
+        self._check()
+        return super().list_chats(limit, cursor, direction)
+
+    def send_message(self, chat_id, text, reply_to=None):
+        self._check()
+        self.sent.append((chat_id, text, reply_to))
+        with self.lock:
+            self._get(chat_id)
+        return {"chatID": chat_id, "pendingMessageID": f"p{len(self.sent)}"}
+
+    def serve_asset(self, url):
+        self.serve_calls += 1
+        return super().serve_asset(url)
+
+
+def by_title(body, title):
+    return next(c for c in body["chats"] if c["title"] == title)
+
+
+class ListTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeBeeper()
+        self.bridge = Bridge(self.fake, poll=60)
+
+    def test_inbox_hides_archived_and_puts_pinned_first(self):
+        body = self.bridge.chat_list("inbox")
+        titles = [c["title"] for c in body["chats"]]
+        self.assertEqual(titles[0], "Family")  # pinned
+        self.assertNotIn("Book club", titles)
+        self.assertEqual(by_title(body, "Family")["net"], "WA")
+        self.assertEqual(body["unread"], 3)  # Family, Sam, #launch
+
+    def test_filters(self):
+        unread = [c["title"] for c in self.bridge.chat_list("unread")["chats"]]
+        self.assertEqual(sorted(unread), ["#launch (rocket)", "Family", "Sam Rivera"])
+        archived = [c["title"] for c in self.bridge.chat_list("archived")["chats"]]
+        self.assertEqual(archived, ["Book club"])
+        with self.assertRaises(BridgeError):
+            self.bridge.chat_list("bogus")
+
+    def test_group_preview_names_sender_and_media_is_labelled(self):
+        body = self.bridge.chat_list("all")
+        self.assertEqual(by_title(body, "Family")["preview"], "Jo: [voice message]")
+        self.assertEqual(by_title(body, "Alex Chen")["preview"], "You: He's so big now!")
+
+    def test_version_only_moves_on_visible_change(self):
+        self.bridge.refresh_chats()
+        v = self.bridge.list_v
+        self.bridge.refresh_chats()
+        self.assertEqual(self.bridge.list_v, v)
+        self.assertFalse(self.bridge.wait_list(v, 0))
+        with self.fake.lock:
+            self.fake._add("!self:imsg", "Someone", "new")
+        self.bridge.refresh_chats()
+        self.assertGreater(self.bridge.list_v, v)
+        self.assertTrue(self.bridge.wait_list(v, 0))
+
+    def test_beeper_down_shows_a_notice_once(self):
+        self.bridge.refresh_chats()
+        self.fake.down = True
+        with self.assertRaises(BeeperError):
+            self.bridge.refresh_chats()
+        v = self.bridge.list_v
+        with self.assertRaises(BeeperError):
+            self.bridge.refresh_chats()
+        self.assertEqual(self.bridge.list_v, v)  # failing again isn't a change
+        self.bridge._chats_at = 0  # stale: chat_list tries Beeper, keeps the last list
+        body = self.bridge.chat_list()
+        self.assertIn("isn't answering", body["notice"])
+        self.assertTrue(body["chats"])
+        self.fake.down = False
+        self.bridge.refresh_chats()
+        self.assertNotIn("notice", self.bridge.chat_list())
+
+    def test_ids_survive_a_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            b1 = Bridge(self.fake, poll=60, state_dir=Path(d))
+            sid = by_title(b1.chat_list(), "Sam Rivera")["id"]
+            b1.close()
+            b2 = Bridge(self.fake, poll=60, state_dir=Path(d))
+            self.assertEqual(b2.ids.chat_id(sid), "!sam:signal")
+
+
+class ViewTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeBeeper()
+        self.bridge = Bridge(self.fake, poll=60)
+        self.list = self.bridge.chat_list("all")
+
+    def sid(self, title):
+        return by_title(self.list, title)["id"]
+
+    def test_family_view(self):
+        view = self.bridge.chat_view(self.sid("Family"))
+        html = view["html"]
+        self.assertTrue(view["group"])
+        self.assertIn('<div class="quote">Dad: [photo] Photos from the beach yesterday</div>', html)
+        self.assertIn("Running late, save me a seat", html)
+        self.assertIn('<div class="react">❤</div>', html)
+        self.assertEqual(len(view["images"]), 1)
+        self.assertIn(f'src="bkimg:{view["images"][0]}"', html)
+        dad = next(m for m in view["messages"] if m["sender"] == "Dad")
+        self.assertEqual(dad["image"], view["images"][0])
+        self.assertIn(f'bk:msg:{dad["id"]}', html)
+        # Oldest first.
+        self.assertLess(html.index("Sunday lunch"), html.index("Running late"))
+
+    def test_mine_are_marked_and_html_is_escaped(self):
+        with self.fake.lock:
+            self.fake._add("!sam:signal", "Sam Rivera", "<script>x</script> & co")
+        html = self.bridge.chat_view(self.sid("Sam Rivera"))["html"]
+        self.assertIn("&lt;script&gt;x&lt;/script&gt; &amp; co", html)
+        self.assertIn('<div class="msg me">', html)
+        self.assertIn("Coffee tomorrow at 10?<br/>Same place", html)
+
+    def test_files_and_paging(self):
+        view = self.bridge.chat_view(self.sid("#launch (rocket)"))
+        self.assertIn("[file: release-notes.pdf, 177 KB]", view["html"])
+        self.assertFalse(view["older"])  # 5 messages, one page
+        with self.fake.lock:
+            for i in range(8):
+                self.fake._add("!work:slack", "Priya", f"msg {i}")
+        view = self.bridge.chat_view(self.sid("#launch (rocket)"))
+        self.assertTrue(view["older"])
+        self.assertIn('href="bk:older"', view["html"])
+        earlier = self.bridge.chat_view(self.sid("#launch (rocket)"), before=view["older"])
+        # 13 messages in pages of 6: the second page is the 6 before the newest 6.
+        self.assertIn("Shipping at 3.", earlier["html"])
+        self.assertNotIn("Staging is green", earlier["html"])
+        self.assertNotIn("msg 7", earlier["html"])
+        self.assertTrue(earlier["older"])
+
+    def test_open_marks_read(self):
+        sid = self.sid("Sam Rivera")
+        view = self.bridge.chat_view(sid, read=True)
+        coffee = next(m for m in view["messages"] if m["text"].startswith("Coffee"))
+        self.assertEqual(view["first_unread"], coffee["id"])  # Sam had 1 unread
+        self.assertIsNone(self.bridge.chat_view(sid)["first_unread"])
+        self.assertEqual(self.fake.chats["!sam:signal"]["unreadCount"], 0)
+        self.assertEqual(by_title(self.bridge.chat_list("all"), "Sam Rivera")["unread"], 0)
+
+    def test_wait_view(self):
+        sid = self.sid("Sam Rivera")
+        view = self.bridge.chat_view(sid)
+        changed, same = self.bridge.wait_view(sid, view["v"], 0)
+        self.assertFalse(changed)
+        with self.fake.lock:
+            self.fake._add("!sam:signal", "Sam Rivera", "?")
+        changed, body = self.bridge.wait_view(sid, view["v"], 0)
+        self.assertTrue(changed)
+        self.assertNotEqual(body["v"], view["v"])
+
+    def test_wait_with_read_marks_new_messages_read(self):
+        sid = self.sid("Sam Rivera")
+        view = self.bridge.chat_view(sid, read=True)
+        with self.fake.lock:
+            self.fake._add("!sam:signal", "Sam Rivera", "still there?")
+        self.assertEqual(self.fake.chats["!sam:signal"]["unreadCount"], 1)
+        changed, body = self.bridge.wait_view(sid, view["v"], 0, read=True)
+        self.assertTrue(changed)
+        self.assertEqual(self.fake.chats["!sam:signal"]["unreadCount"], 0)
+
+    def test_unknown_chat(self):
+        with self.assertRaises(BridgeError) as e:
+            self.bridge.chat_view("zzzzzzzz")
+        self.assertEqual(e.exception.status, 404)
+
+
+class SendTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeBeeper()
+        self.bridge = Bridge(self.fake, poll=60)
+        self.sid = by_title(self.bridge.chat_list("all"), "Family")["id"]
+
+    def test_send_shows_pending_until_listed(self):
+        view = self.bridge.send(self.sid, "  On my way  ", client_msg_id="a1")
+        self.assertEqual(self.fake.sent, [("!fam:wa", "On my way", None)])
+        self.assertIn("You · sending…", view["html"])
+        with self.fake.lock:
+            self.fake._add("!fam:wa", None, "On my way")
+        view = self.bridge.chat_view(self.sid)
+        self.assertNotIn("sending…", view["html"])
+        self.assertEqual(view["html"].count("On my way"), 1)
+
+    def test_retry_with_same_id_sends_once(self):
+        self.bridge.send(self.sid, "hi", client_msg_id="same")
+        self.bridge.send(self.sid, "hi", client_msg_id="same")
+        self.assertEqual(len(self.fake.sent), 1)
+        self.bridge.send(self.sid, "hi", client_msg_id="other")
+        self.assertEqual(len(self.fake.sent), 2)
+
+    def test_reply_to_a_message(self):
+        view = self.bridge.chat_view(self.sid)
+        dad = next(m for m in view["messages"] if m["sender"] == "Dad")
+        self.bridge.send(self.sid, "Me!", reply_to=dad["id"], client_msg_id="r")
+        dad_long = next(m["id"] for m in self.fake.messages["!fam:wa"] if m.get("senderName") == "Dad")
+        self.assertEqual(self.fake.sent[-1][2], dad_long)
+        other = self.bridge.chat_view(by_title(self.bridge.chat_list("all"), "Sam Rivera")["id"])
+        with self.assertRaises(BridgeError) as e:
+            self.bridge.send(self.sid, "x", reply_to=other["messages"][0]["id"])
+        self.assertEqual(e.exception.status, 409)
+
+    def test_bad_text(self):
+        for text in (None, "", "   ", 5, "x" * 4001):
+            with self.assertRaises(BridgeError):
+                self.bridge.send(self.sid, text)
+        self.assertEqual(self.fake.sent, [])
+
+    def test_send_when_beeper_is_down(self):
+        self.fake.down = True
+        with self.assertRaises(BridgeError) as e:
+            self.bridge.send(self.sid, "hi", client_msg_id="x")
+        self.assertEqual(e.exception.status, 503)
+        self.fake.down = False
+        self.bridge.send(self.sid, "hi", client_msg_id="x")  # a failed send isn't remembered
+        self.assertEqual(len(self.fake.sent), 1)
+
+
+class DiscordNamesTests(unittest.TestCase):
+    """Discord channels: Beeper's senderName is the Matrix ID; names come from room state."""
+
+    def setUp(self):
+        self.fake = FakeBeeper()
+        self.fake.state_calls = self.fake.profile_calls = 0
+        cid = "!chan:discord"
+        self.fake.chats[cid] = {"id": cid, "title": "#general", "network": "Discord", "type": "group",
+                                "unreadCount": 0, "participants": {"items": [], "total": 1}}
+        self.fake.messages[cid] = []
+        for i, uid in enumerate(["@discordgo_1:beeper.local", "@discordgo_2:beeper.local",
+                                 "@discordgo_3:beeper.local"]):
+            self.fake._add(cid, uid, f"hello {i}", senderID=uid)
+        state = [{"type": "m.room.member", "state_key": "@discordgo_1:beeper.local",
+                  "content": {"displayname": "Amanda"}},
+                 {"type": "m.room.member", "state_key": "@discordgo_2:beeper.local",
+                  "content": {"displayname": "Ҡ𝖊𝖓𝖉𝖆𝖑𝖎𝖓𝖆"}},
+                 {"type": "m.room.topic", "state_key": "", "content": {}}]
+
+        def room_state(chat_id):
+            self.fake.state_calls += 1
+            return state if chat_id == cid else []
+
+        def profile(user_id):
+            self.fake.profile_calls += 1
+            return {"displayname": "mistermarvel"} if user_id == "@discordgo_3:beeper.local" else {}
+        self.fake.room_state, self.fake.profile = room_state, profile
+        self.bridge = Bridge(self.fake, poll=60)
+
+    def test_names_in_chat_and_list(self):
+        sid = by_title(self.bridge.chat_list("all"), "#general")["id"]
+        self.assertEqual(by_title(self.bridge.chat_list("all"), "#general")["preview"], "mistermarvel: hello 2")
+        html = self.bridge.chat_view(sid)["html"]
+        self.assertIn("Amanda ·", html)
+        self.assertIn("Ҡendalina ·", html)  # fancy letters made plain (Ҡ is a real Cyrillic letter)
+        self.assertIn("mistermarvel ·", html)  # not in the room's state: their profile
+        self.assertNotIn("discordgo", html)
+        self.bridge.chat_view(sid)
+        self.assertEqual(self.fake.state_calls, 1)  # kept, not asked again
+
+    def test_bare_previews_are_filled_in(self):
+        cid = "!chan:discord"
+        gif = self.fake._add(cid, "@discordgo_1:beeper.local", "", senderID="@discordgo_1:beeper.local",
+                             type="VIDEO", attachments=[{"type": "video", "isGif": True, "mimeType": "video/mp4"}])
+        bare = {k: gif[k] for k in ("id", "chatID", "senderID", "senderName", "timestamp", "sortKey")}
+        self.fake.chats[cid]["preview"] = bare  # as Beeper's list gives it
+        calls = []
+
+        def get_message(chat_id, message_id):
+            calls.append(message_id)
+            return next(dict(m) for m in self.fake.messages[chat_id] if m["id"] == message_id)
+        self.fake.get_message = get_message
+        self.assertEqual(by_title(self.bridge.chat_list("all"), "#general")["preview"], "Amanda: [GIF]")
+        self.bridge.refresh_chats()
+        self.assertEqual(calls, [gif["id"]])  # once, then from memory
+
+    def test_reaction_previews(self):
+        self.assertEqual(render.message_summary({"type": "REACTION", "isHidden": True}), "reacted to a message")
+        self.assertEqual(render.message_summary({"type": "REACTION", "text": "👍"}), "reacted 👍")
+        self.assertEqual(render.chat_preview({"type": "single", "preview": {"type": "REACTION", "isSender": True}}),
+                         "You: reacted to a message")
+
+    def test_send_status(self):
+        ok = {"isSender": True, "text": "hi", "timestamp": "2026-11-28T07:55:27.622Z",
+              "sendStatus": {"status": "SUCCESS", "timestamp": "2026-11-28T07:55:27.973Z"}}
+        html = render.message_html(ok, "m1", image_ref=lambda a, alt: None, quote=None, show_sender=True)
+        self.assertNotIn("status", html)
+        self.assertNotIn("2026", html)
+        self.assertIsNone(render.send_status_label({"sendStatus": "sent"}))
+        self.assertEqual(render.send_status_label({"sendStatus": {"status": "FAILED"}}), "not sent")
+        self.assertEqual(render.send_status_label({"sendStatus": {"status": "PENDING"}}), "sending…")
+
+    def test_clean_name(self):
+        from beeperbridge.names import clean, looks_like_id
+        self.assertEqual(clean("𝓐𝓶𝔂  Lee"), "Amy Lee")
+        self.assertEqual(clean("Zoë"), "Zoë")
+        self.assertTrue(looks_like_id("@x:beeper.local"))
+        self.assertFalse(looks_like_id("Amanda"))
+
+
+class ActionTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeBeeper()
+        self.bridge = Bridge(self.fake, poll=60)
+        self.bridge.refresh_chats()
+        self.sid = by_title(self.bridge.chat_list("all"), "Sam Rivera")["id"]
+
+    def test_actions_show_in_the_list_at_once(self):
+        v = self.bridge.list_v
+        self.bridge.action(self.sid, "read")
+        self.assertGreater(self.bridge.list_v, v)
+        self.assertEqual(by_title(self.bridge.chat_list(), "Sam Rivera")["unread"], 0)
+        self.bridge.action(self.sid, "unread")
+        self.assertTrue(by_title(self.bridge.chat_list("unread"), "Sam Rivera")["marked_unread"])
+        self.bridge.action(self.sid, "archive")
+        self.assertNotIn("Sam Rivera", [c["title"] for c in self.bridge.chat_list()["chats"]])
+        self.assertTrue(self.fake.chats["!sam:signal"]["isArchived"])
+        self.bridge.action(self.sid, "unarchive")
+        self.assertIn("Sam Rivera", [c["title"] for c in self.bridge.chat_list()["chats"]])
+        with self.assertRaises(BridgeError):
+            self.bridge.action(self.sid, "explode")
+
+
+class ImageTests(unittest.TestCase):
+    def test_asset_urls(self):
+        self.assertEqual(asset_url({"id": "mxc://a/b", "srcURL": "file:///x"}), "mxc://a/b")
+        self.assertEqual(asset_url({"id": "x", "srcURL": "/tmp/p.jpg"}), "file:///tmp/p.jpg")
+        self.assertIsNone(asset_url({"id": "x", "srcURL": "https://cdn/p.jpg"}))
+        self.assertEqual(asset_url({"_poster": True, "posterImg": "localmxc://v"}), "localmxc://v")
+
+    def test_shrunk_grayscale_and_cached(self):
+        fake = FakeBeeper()
+        with tempfile.TemporaryDirectory() as d:
+            images = Images(fake, Path(d))
+            ref = images.ref({"type": "img", "id": "mxc://demo/beach"}, "beach")
+            image_id = ref.split("bkimg:")[1].split('"')[0]
+            data, ctype = images.get(image_id, 200)
+            self.assertEqual(ctype, "image/jpeg")
+            if images.pillow:
+                from PIL import Image
+                with Image.open(io.BytesIO(data)) as im:
+                    self.assertEqual(im.mode, "L")
+                    self.assertEqual(im.width, 200)
+            again = Images(fake, Path(d))  # a restart: the disk cache still has it
+            again.registry[image_id] = "mxc://demo/beach"
+            self.assertEqual(again.get(image_id, 200), (data, ctype))
+            self.assertEqual(fake.serve_calls, 1)
+            with self.assertRaises(Exception):
+                images.get("unknown1", 200)
+
+    def test_transparent_png_goes_on_white(self):
+        images = Images(None, None)
+        if not images.pillow:
+            self.skipTest("Pillow isn't installed")
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGBA", (10, 10), (0, 0, 0, 0)).save(buf, "PNG")
+        data, _ = images.for_eink(buf.getvalue(), "image/png", 100)
+        with Image.open(io.BytesIO(data)) as im:
+            self.assertGreater(im.getpixel((5, 5)), 240)
+
+
+class RenderTests(unittest.TestCase):
+    def test_network_short(self):
+        self.assertEqual(render.network_short("WhatsApp"), "WA")
+        self.assertEqual(render.network_short("Something Long Name"), "Somethin")
+
+    def test_html_message_text(self):
+        m = {"text": "<blockquote>Replied to @Ray Walz's story</blockquote><p><a href=\"https://ig/s/1\">"
+                     "https://ig/s/1</a></p>"}
+        self.assertEqual(render.message_text(m), "↪ Replied to @Ray Walz's story\nhttps://ig/s/1")
+        self.assertEqual(render.message_text({"text": "<p>a &amp; b<br>c</p>"}), "a & b\nc")
+        self.assertEqual(render.message_text({"text": "2 < 3 and 4 > 1"}), "2 < 3 and 4 > 1")  # not HTML
+        self.assertEqual(render.message_summary({"text": "<p><b>hi</b></p>"}), "hi")
+        html = render.message_html({"text": "<p>x</p>", "timestamp": "2026-11-27T10:00:00Z"}, "m1",
+                                   image_ref=lambda a, alt: None, quote=None, show_sender=False)
+        self.assertNotIn("&lt;p&gt;", html)
+
+    def test_emoji_become_names(self):
+        self.assertEqual(render.plain_emoji("ok 👍🏽!"), "ok (thumbs up)!")
+        self.assertEqual(render.plain_emoji("🇺🇸 ❤️"), "US ❤")  # ❤ is in the fonts; the selector goes
+        self.assertEqual(render.plain_emoji("👨‍👩‍👧"), "(man)(woman)(girl)")
+        self.assertIn("(face with tears of joy)", render.text_html("lol 😂"))
+        self.assertEqual(render.one_line("🎉 done"), "(party popper) done")
+
+    def test_emoji_as_pictures(self):
+        token = render.RAW_EMOJI.set(True)
+        try:
+            self.assertEqual(render.esc("ok 👍🏽 & 1️⃣"),
+                             'ok <span class="emo">👍🏽</span> &amp; <span class="emo">1️⃣</span>')
+            self.assertEqual(render.esc("👨‍👩‍👧 🇺🇸"),
+                             '<span class="emo">👨‍👩‍👧</span> <span class="emo">🇺🇸</span>')
+            self.assertEqual(render.esc("2 < 3 ↪ #1 ©"), "2 &lt; 3 ↪ #1 ©")  # text symbols stay text
+            self.assertEqual(render.one_line("🎉 done"), "🎉 done")  # lists draw them with a fallback font
+            self.assertTrue(render.in_emoji_font(0x1F44D))
+            self.assertFalse(render.in_emoji_font(0x1F6DD + 0x900))  # not an emoji at all
+        finally:
+            render.RAW_EMOJI.reset(token)
+        self.assertEqual(render.plain_emoji("1️⃣"), "1")
+
+    def test_reactions_hidden_and_sender_shown_on_change(self):
+        ms = [
+            {"id": "1", "isSender": False, "senderID": "a", "senderName": "Ann", "text": "one",
+             "timestamp": "2026-11-27T10:00:00Z"},
+            {"id": "2", "isSender": False, "senderID": "a", "senderName": "Ann", "text": "two",
+             "timestamp": "2026-11-27T10:01:00Z"},
+            {"id": "3", "type": "REACTION", "text": "👍", "timestamp": "2026-11-27T10:02:00Z"},
+            {"id": "4", "isSender": True, "text": "three", "timestamp": "2026-11-27T10:03:00Z"},
+        ]
+        html = render.chat_html(ms, lambda m: m["id"], image_ref=lambda a, alt: None, older=False)
+        self.assertEqual(html.count("Ann ·"), 1)
+        self.assertNotIn("👍", html)
+        self.assertIn(">You · ", html)
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeBeeper()
+        self.bridge = Bridge(self.fake, poll=60)
+        self.httpd = serve(self.bridge, "127.0.0.1", 0, "secret")
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def call(self, method, path, body=None, token="secret"):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        if token:
+            req.add_header("authorization", f"Bearer {token}")
+        if data:
+            req.add_header("content-type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.headers.get("content-type"), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("content-type"), e.read()
+
+    def json(self, *a, **kw):
+        status, _ct, raw = self.call(*a, **kw)
+        return status, json.loads(raw)
+
+    def test_auth(self):
+        self.assertEqual(self.call("GET", "/v1/health", token=None)[0], 401)
+        self.assertEqual(self.call("GET", "/v1/health", token="wrong")[0], 401)
+        status, body = self.json("GET", "/v1/health")
+        self.assertEqual((status, body["beeper"]), (200, "ok"))
+
+    def test_flow(self):
+        status, body = self.json("GET", "/v1/chats?filter=unread&limit=2")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["chats"]), 2)
+        self.assertTrue(body["more"])
+        sid = body["chats"][0]["id"]
+        status, view = self.json("GET", f"/v1/chats/{sid}?read=1")
+        self.assertEqual(status, 200)
+        status, waited = self.json("GET", f"/v1/chats/{sid}/wait?v={view['v']}&timeout=0")
+        self.assertEqual((status, waited["changed"]), (200, False))
+        status, sent = self.json("POST", f"/v1/chats/{sid}/send", {"text": "hello", "client_msg_id": "c1"})
+        self.assertEqual(status, 200)
+        self.assertIn("sending…", sent["html"])
+        status, body = self.json("POST", f"/v1/chats/{sid}/archive")
+        self.assertEqual((status, body["ok"]), (200, True))
+        status, img_ct, data = self.call("GET", f"/v1/img/{view['images'][0]}.jpg?w=300")
+        self.assertEqual((status, img_ct), (200, "image/jpeg"))
+        status, waited = self.json("GET", f"/v1/chats/wait?v=0&timeout=0")
+        self.assertTrue(waited["changed"])
+
+    def test_unused_body_doesnt_spill_into_the_next_request(self):
+        import http.client
+        sid = self.json("GET", "/v1/chats")[1]["chats"][0]["id"]
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
+        headers = {"authorization": "Bearer secret", "content-type": "application/json"}
+        conn.request("POST", f"/v1/chats/{sid}/read", body="{}", headers=headers)
+        self.assertEqual(conn.getresponse().read() and 200, 200)
+        conn.request("GET", "/v1/health", headers=headers)  # same connection
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(json.loads(resp.read())["ok"])
+        conn.close()
+
+    def test_emoji_mode_is_per_request(self):
+        with self.fake.lock:
+            self.fake._add("!sam:signal", "Sam Rivera", "great 🎉")
+        sid = next(c["id"] for c in self.json("GET", "/v1/chats?filter=all")[1]["chats"]
+                   if c["title"] == "Sam Rivera")
+        names = self.json("GET", f"/v1/chats/{sid}")[1]
+        pictures = self.json("GET", f"/v1/chats/{sid}?emoji=1")[1]
+        self.assertIn("great (party popper)", names["html"])
+        self.assertIn('great <span class="emo">🎉</span>', pictures["html"])
+        rows = self.json("GET", "/v1/chats?filter=all&emoji=1")[1]["chats"]
+        self.assertEqual(next(c for c in rows if c["title"] == "Sam Rivera")["preview"], "great 🎉")
+        self.assertIn("(party popper)", self.json("GET", f"/v1/chats/{sid}")[1]["html"])  # not sticky
+
+    def test_errors(self):
+        self.assertEqual(self.json("GET", "/v1/chats/nochat99")[0], 404)
+        self.assertEqual(self.json("GET", "/v1/nope")[0], 404)
+        self.assertEqual(self.json("GET", "/v1/chats?limit=x")[0], 400)
+        sid = self.json("GET", "/v1/chats")[1]["chats"][0]["id"]
+        self.assertEqual(self.json("POST", f"/v1/chats/{sid}/send", {"text": ""})[0], 400)
+        self.assertEqual(self.json("GET", "/v1/img/unknown1")[0], 404)
+
+
+class InstallTests(unittest.TestCase):
+    def test_install_writes_settings_and_keeps_others(self):
+        with tempfile.TemporaryDirectory() as d:
+            ko = Path(d) / ".adds" / "koreader"
+            (ko / "plugins").mkdir(parents=True)
+            (ko / "settings").mkdir()
+            (ko / "settings" / "beeper.lua").write_text('return {\n    ["mark_read"] = false,\n}\n')
+            dest, settings = install(Path(d), "http://100.1.2.3:8788", "tok")
+            self.assertTrue((dest / "main.lua").exists())
+            text = settings.read_text()
+            self.assertIn('["bridge_url"] = "http://100.1.2.3:8788",', text)
+            self.assertIn('["bridge_token"] = "tok",', text)
+            self.assertIn('["mark_read"] = false', text)
+            install(Path(d), "http://100.1.2.3:8788", "tok2")  # again: replaces its own copy
+            self.assertIn('"tok2"', settings.read_text())
+
+    def test_wont_replace_another_plugin(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "plugins" / "beeper.koplugin").mkdir(parents=True)
+            (Path(d) / "plugins" / "beeper.koplugin" / "_meta.lua").write_text('return { name = "other" }')
+            with self.assertRaises(InstallError):
+                install(Path(d), "http://x:1", "")
+
+    def test_write_settings_escapes(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "s.lua"
+            write_settings(p, {"bridge_token": 'a"b\\c'})
+            self.assertIn(r'"a\"b\\c"', p.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,439 @@
+"""What the device sees: Beeper's chats as short rows, a chat as HTML, and actions.
+
+A background thread checks Beeper's chat list every `poll` seconds. The list has a
+version `list_v` that goes up when anything a row shows changes, so the device's
+quick "changed since v?" checks cost nothing when nothing happened. A chat view's
+version is a fingerprint of its HTML, checked against Beeper on demand.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import threading
+import time
+from pathlib import Path
+
+from . import render
+from .beeper import BeeperError
+from .images import Images, asset_url
+from .names import Names
+
+log = logging.getLogger("beeperbridge.core")
+
+LIST_FETCH = 100  # chats fetched per check; the device shows the first ones
+MAX_TEXT = 4000
+SENT_KEEP = 600  # seconds a client_msg_id is remembered, so a retried send isn't sent twice
+PENDING_KEEP = 120  # seconds a sent message shows as "sending…" until Beeper lists it
+FILTERS = ("inbox", "unread", "archived", "all")
+
+
+class BridgeError(Exception):
+    def __init__(self, status: int, message: str):
+        self.status = status
+        super().__init__(message)
+
+
+def _from_beeper(e: BeeperError) -> BridgeError:
+    if e.kind == "missing":
+        return BridgeError(404, str(e))
+    if e.kind == "down":
+        return BridgeError(503, str(e))
+    return BridgeError(502, str(e))
+
+
+class Ids:
+    """Short ids ↔ Beeper's long ones. Chat ids are kept on disk, so a device's ids
+    survive a bridge restart; message ids only for as long as the bridge runs."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self.lock = threading.Lock()
+        self.chats: dict[str, str] = {}
+        self.messages: dict[str, tuple[str, str]] = {}  # short -> (chat id, message id)
+        if path and path.exists():
+            try:
+                self.chats = dict(json.loads(path.read_text()).get("chats", {}))
+            except (ValueError, OSError) as e:
+                log.warning("couldn't read %s: %s", path, e)
+        self._dirty = False
+
+    def chat(self, long_id: str) -> str:
+        sid = render.short_id("c:" + long_id)
+        with self.lock:
+            if self.chats.get(sid) != long_id:
+                self.chats[sid] = long_id
+                self._dirty = True
+        return sid
+
+    def message(self, chat_id: str, message_id: str) -> str:
+        sid = render.short_id("m:" + chat_id + "\0" + message_id)
+        with self.lock:
+            self.messages[sid] = (chat_id, message_id)
+        return sid
+
+    def chat_id(self, sid: str) -> str | None:
+        with self.lock:
+            return self.chats.get(sid)
+
+    def message_id(self, sid: str) -> tuple[str, str] | None:
+        with self.lock:
+            return self.messages.get(sid)
+
+    def save(self) -> None:
+        with self.lock:
+            if not self._dirty or not self.path:
+                return
+            data = json.dumps({"chats": self.chats})
+            self._dirty = False
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".part")
+        tmp.write_text(data)
+        tmp.replace(self.path)
+
+
+class Bridge:
+    def __init__(self, client, *, poll: float = 10.0, state_dir: Path | None = None,
+                 images: Images | None = None):
+        self.client = client
+        self.poll = poll
+        self.ids = Ids(state_dir / "ids.json" if state_dir else None)
+        self.images = images or Images(client, state_dir / "images" if state_dir else None)
+        self.names = Names(client)
+        self._full_previews: dict[tuple[str, str], dict] = {}  # (chat id, message id) -> message
+        self.cond = threading.Condition()
+        self.list_v = 0
+        self._rows_fp = None  # what the list's rows show
+        self._seen = None  # (rows fingerprint, problem) when list_v last went up
+        self._chats: list[dict] = []  # Beeper's chat objects, most recent first
+        self._chats_at = 0.0
+        self.problem: str | None = None  # why Beeper can't be reached, for the device's notice
+        self._send_lock = threading.Lock()
+        self._sent: dict[str, tuple[float, dict]] = {}
+        self._pending: dict[str, list[tuple[float, str]]] = {}  # chat id -> [(when, text)]
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # ---- lifecycle -----------------------------------------------------------
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True, name="beeper-poll")
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        self.ids.save()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.refresh_chats()
+            except Exception:
+                log.exception("checking Beeper's chats failed")
+            self._stop.wait(self.poll)
+
+    def check(self) -> str:
+        """A line for the log at startup: is Beeper there, and does it take the token?"""
+        try:
+            info = self.client.info()
+        except BeeperError as e:
+            return f"not reachable yet: {e}"
+        try:
+            self.client.list_chats(limit=1)
+        except BeeperError as e:
+            return f"reachable, but: {e}"
+        app = info.get("app") if isinstance(info, dict) else None
+        version = app.get("version") if isinstance(app, dict) else info.get("version") if isinstance(info, dict) else None
+        return f"connected (Beeper Desktop {version or 'version unknown'})"
+
+    # ---- the chat list -----------------------------------------------------------
+
+    def refresh_chats(self) -> list[dict]:
+        try:
+            body = self.client.list_chats(limit=LIST_FETCH)
+        except BeeperError as e:
+            if self.problem != str(e):
+                log.warning("%s", e)
+            self.problem = str(e)
+            self._note_change(self._rows_fp)  # the notice is part of what the list shows
+            raise
+        chats = [c for c in body.get("items") or [] if isinstance(c, dict) and c.get("id")]
+        for c in chats:
+            self._fill_preview(c)
+            if c.get("type") == "group":
+                self.names.fix_preview(c)
+        if self.problem:
+            log.info("Beeper is answering again")
+        self.problem = None
+        rows = [render.chat_row(c, self.ids.chat(c["id"])) for c in chats]
+        self.ids.save()
+        with self.cond:
+            self._chats = chats
+            self._chats_at = time.monotonic()
+        self._note_change(render.list_fingerprint(rows))
+        return chats
+
+    def _fill_preview(self, chat: dict) -> None:
+        """Beeper's list sometimes gives the last message as only who and when (photos, GIFs
+        and other media on some networks): fetch the whole message once, by id."""
+        p = chat.get("preview")
+        if not isinstance(p, dict) or not p.get("id") or p.get("isDeleted"):
+            return
+        if p.get("text") or p.get("attachments") or p.get("type"):
+            return
+        key = (chat["id"], p["id"])
+        full = self._full_previews.get(key)
+        if full is None:
+            fetch = getattr(self.client, "get_message", None)
+            if not fetch:
+                return
+            try:
+                full = fetch(chat["id"], p["id"]) or {}
+            except BeeperError as e:
+                log.info("couldn't fetch a preview message: %s", e)
+                full = {}
+            if len(self._full_previews) > 2000:
+                self._full_previews.clear()
+            self._full_previews[key] = full
+        if full:
+            chat["preview"] = {**full, **{k: v for k, v in p.items() if v is not None}}
+
+    def _note_change(self, fingerprint) -> None:
+        key = (fingerprint, self.problem)
+        with self.cond:
+            self._rows_fp = fingerprint
+            if key != self._seen:
+                self._seen = key
+                self.list_v += 1
+                self.cond.notify_all()
+
+    def _current_chats(self) -> list[dict]:
+        with self.cond:
+            fresh = time.monotonic() - self._chats_at < self.poll * 1.5 and self._chats
+            chats = list(self._chats)
+        if fresh:
+            return chats
+        try:
+            return self.refresh_chats()
+        except BeeperError:
+            return chats  # the last good list, with a notice
+
+    def chat_list(self, filter: str = "inbox", limit: int = 30) -> dict:
+        if filter not in FILTERS:
+            raise BridgeError(400, f"filter is one of {', '.join(FILTERS)}")
+        rows = [render.chat_row(c, self.ids.chat(c["id"])) for c in self._current_chats()]
+        if filter == "inbox":
+            rows = [r for r in rows if not r["archived"]]
+        elif filter == "unread":
+            rows = [r for r in rows if not r["archived"] and (r["unread"] or r["marked_unread"])]
+        elif filter == "archived":
+            rows = [r for r in rows if r["archived"]]
+        # Pinned chats first, as in Beeper's inbox; otherwise most recent first.
+        rows.sort(key=lambda r: not r["pinned"])
+        body = {"v": self.list_v, "filter": filter, "chats": rows[:limit], "more": len(rows) > limit,
+                "unread": sum(1 for r in rows if (r["unread"] or r["marked_unread"]) and not r["archived"])}
+        if self.problem:
+            body["notice"] = self.problem
+        return body
+
+    def wait_list(self, v: int, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            while self.list_v == v:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self.cond.wait(left)
+            return True
+
+    # ---- one chat ----------------------------------------------------------------
+
+    def _chat_id(self, sid: str) -> str:
+        long_id = self.ids.chat_id(sid)
+        if long_id is None:
+            # A restart lost nothing on disk, but a chat seen only by another bridge might
+            # come up: look through the current list once.
+            for c in self._current_chats():
+                if self.ids.chat(c["id"]) == sid:
+                    return c["id"]
+            raise BridgeError(404, "no such chat (go back to the chat list)")
+        return long_id
+
+    def _chat(self, chat_id: str) -> dict:
+        with self.cond:
+            for c in self._chats:
+                if c["id"] == chat_id:
+                    return c
+        try:
+            return self.client.get_chat(chat_id)
+        except BeeperError as e:
+            raise _from_beeper(e) from None
+
+    def chat_view(self, sid: str, before: str | None = None, read: bool = False) -> dict:
+        chat_id = self._chat_id(sid)
+        unread_before = int(self._chat(chat_id).get("unreadCount") or 0) if not before else 0
+        if read and not before:
+            self._mark_read_quietly(chat_id)
+        chat = self._chat(chat_id)
+        try:
+            page = self.client.list_messages(chat_id, cursor=before, direction="before" if before else None)
+        except BeeperError as e:
+            raise _from_beeper(e) from None
+        messages = render.sort_messages(page.get("items") or [])
+        self.names.fix_messages(chat_id, messages)
+        pending = [] if before else self._pending_texts(chat_id, messages)
+        image_ids: list[str] = []
+
+        def image_ref(att, alt):
+            ref = self.images.ref(att, alt)
+            if ref:
+                image_ids.append(ref.split('src="bkimg:', 1)[1].split('"', 1)[0])
+            return ref
+
+        def ids(m):
+            return self.ids.message(chat_id, str(m.get("id")))
+
+        older = page.get("oldestCursor") if page.get("hasMore") else None
+        html = render.chat_html(messages, ids, image_ref=image_ref, older=bool(older), pending=pending)
+        title = render.plain_emoji(render.clean_name(chat.get("title") or "")) or "Chat"
+        row = render.chat_row(chat, sid)
+        caps = chat.get("capabilities") if isinstance(chat.get("capabilities"), dict) else {}
+        body = {
+            "id": sid,
+            "title": title,
+            "network": row["network"],
+            "net": row["net"],
+            "group": row["group"],
+            "archived": row["archived"],
+            "unread": 0 if read else row["unread"],
+            "html": html,
+            "images": list(dict.fromkeys(image_ids)),
+            "older": older,
+            "can_send": not chat.get("isReadOnly") and caps.get("canSendMessages", True) is not False,
+            "messages": [self._message_row(chat_id, m) for m in messages if render.visible(m)],
+        }
+        # Where to start reading: the first of the unread messages from others.
+        theirs = [r for r in body["messages"] if not r["you"]]
+        body["first_unread"] = theirs[-unread_before]["id"] if 0 < unread_before <= len(theirs) else None
+        body["v"] = hashlib.sha1((title + "\0" + html).encode()).hexdigest()[:12]
+        return body
+
+    def _message_row(self, chat_id: str, m: dict) -> dict:
+        """What the device needs to offer "Reply to this": who, and a line of what."""
+        images = [a for a in m.get("attachments") or [] if isinstance(a, dict) and a.get("type") == "img"]
+        return {
+            "id": self.ids.message(chat_id, str(m.get("id"))),
+            "sender": "You" if m.get("isSender") else render.plain_emoji(m.get("senderName") or ""),
+            "you": bool(m.get("isSender")),
+            "text": render.one_line(render.message_summary(m), 120),
+            "image": render.short_id(u) if images and (u := asset_url(images[0])) else None,
+        }
+
+    def wait_view(self, sid: str, v: str, timeout: float, read: bool = False) -> tuple[bool, dict]:
+        """`read`: a chat open on the device; what arrives in it is read, so say so to Beeper."""
+        deadline = time.monotonic() + timeout
+        while True:
+            body = self.chat_view(sid)
+            if body["v"] != v:
+                if read:
+                    self._mark_read_quietly(self._chat_id(sid))
+                    body["unread"] = 0
+                return True, body
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False, body
+            self._stop.wait(min(self.poll, left))
+
+    # ---- actions -------------------------------------------------------------------
+
+    def send(self, sid: str, text, reply_to=None, client_msg_id=None) -> dict:
+        if not isinstance(text, str) or not text.strip():
+            raise BridgeError(400, "send `text`")
+        text = text.strip()
+        if len(text) > MAX_TEXT:
+            raise BridgeError(400, f"messages are at most {MAX_TEXT} characters")
+        chat_id = self._chat_id(sid)
+        reply_long = None
+        if reply_to:
+            found = self.ids.message_id(str(reply_to))
+            if not found or found[0] != chat_id:
+                raise BridgeError(409, "that message isn't in this chat any more; reopen the chat")
+            reply_long = found[1]
+        with self._send_lock:
+            now = time.monotonic()
+            self._sent = {k: e for k, e in self._sent.items() if now - e[0] < SENT_KEEP}
+            key = str(client_msg_id) if client_msg_id else None
+            if key and key in self._sent:
+                log.info("duplicate send %s dropped", key)
+                return self.chat_view(sid)
+            try:
+                result = self.client.send_message(chat_id, text, reply_to=reply_long)
+            except BeeperError as e:
+                raise _from_beeper(e) from None
+            if key:
+                self._sent[key] = (now, result)
+            self._pending.setdefault(chat_id, []).append((now, text))
+        log.info("sent a message to %s", sid)
+        return self.chat_view(sid)
+
+    def _pending_texts(self, chat_id: str, messages: list[dict]) -> list[str]:
+        """Sent messages Beeper doesn't list yet (it adds them once the network confirms)."""
+        entries = self._pending.get(chat_id)
+        if not entries:
+            return []
+        now = time.monotonic()
+        mine = [render.message_text(m) for m in messages[-20:] if m.get("isSender")]
+        keep = []
+        for when, text in entries:
+            if text in mine:
+                mine.remove(text)
+            elif now - when < PENDING_KEEP:
+                keep.append((when, text))
+        if keep:
+            self._pending[chat_id] = keep
+        else:
+            self._pending.pop(chat_id, None)
+        return [t for _w, t in keep]
+
+    def _mark_read_quietly(self, chat_id: str) -> None:
+        try:
+            self.client.mark_read(chat_id)
+        except BeeperError as e:
+            log.warning("couldn't mark a chat read: %s", e)
+            return
+        self._after_action(chat_id, unreadCount=0, isMarkedUnread=False)
+
+    def action(self, sid: str, action: str) -> dict:
+        chat_id = self._chat_id(sid)
+        try:
+            if action == "read":
+                self.client.mark_read(chat_id)
+                self._after_action(chat_id, unreadCount=0, isMarkedUnread=False)
+            elif action == "unread":
+                self.client.mark_unread(chat_id)
+                self._after_action(chat_id, isMarkedUnread=True)
+            elif action == "archive":
+                self.client.archive(chat_id, True)
+                self._after_action(chat_id, isArchived=True)
+            elif action == "unarchive":
+                self.client.archive(chat_id, False)
+                self._after_action(chat_id, isArchived=False)
+            else:
+                raise BridgeError(400, "action is read, unread, archive or unarchive")
+        except BeeperError as e:
+            raise _from_beeper(e) from None
+        return {"ok": True, "v": self.list_v}
+
+    def _after_action(self, chat_id: str, **fields) -> None:
+        """Show an action in the list right away, before Beeper's own list catches up."""
+        with self.cond:
+            for c in self._chats:
+                if c["id"] == chat_id:
+                    c.update(fields)
+            rows = [render.chat_row(c, self.ids.chat(c["id"])) for c in self._chats]
+        self._note_change(render.list_fingerprint(rows))
+
+    def health(self) -> dict:
+        return {"ok": True, "list_v": self.list_v, "beeper": "ok" if not self.problem else "down",
+                **({"notice": self.problem} if self.problem else {})}

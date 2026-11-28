@@ -1,0 +1,28 @@
+# systemd user service that keeps Beeper Desktop running on a machine with no screen,
+# so its local API (port 23373) is always there for the bridge.
+#
+# 1. Download the Linux AppImage from https://www.beeper.com/download to ~/Applications/Beeper.AppImage
+#    and chmod +x it. Needs xvfb-run (apt install xvfb).
+# 2. Log in once with a screen (or over VNC/X forwarding), turn on Settings → Integrations →
+#    Desktop API, and make an approved connection for the bridge's BEEPER_TOKEN.
+#    Leave Remote Access off.
+# 3. Install:
+#      cp contrib/beeper-desktop.service ~/.config/systemd/user/
+#      systemctl --user daemon-reload && systemctl --user enable --now beeper-desktop
+#
+# Logs: journalctl --user -u beeper-desktop -f
+
+[Unit]
+Description=Beeper Desktop (headless, for its local API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# -a picks a free display number; the window goes to the virtual screen.
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1280x800x24" %h/Applications/Beeper.AppImage --no-sandbox
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

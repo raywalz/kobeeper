@@ -1,0 +1,26 @@
+# systemd user service for the KOBeeper bridge.
+#
+# Install (adjust the path to your checkout):
+#   sed "s#@REPO@#$HOME/dev/kobeeper#" contrib/beeper-bridge.service \
+#       > ~/.config/systemd/user/beeper-bridge.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now beeper-bridge
+#
+# For it to run without an active login session: loginctl enable-linger "$USER"
+# Logs: journalctl --user -u beeper-bridge -f
+
+[Unit]
+Description=KOBeeper bridge (Beeper chats for e-readers)
+After=network-online.target beeper-desktop.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@/bridge
+ExecStart=/usr/bin/env python3 -m beeperbridge --env @REPO@/.env
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
