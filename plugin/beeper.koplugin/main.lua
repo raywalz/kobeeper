@@ -741,13 +741,14 @@ function Beeper:showChat(view, opts)
         title = str(view.title) or _("Chat"),
         html = placeImages(html, self:fetchImages(images)),
         resource_dir = imageDir(),
+        -- Close last, as in KOReader's text viewer and dictionary popup (and T3Kode).
         buttons = {{
-            { text = _("Close"), callback = function() viewer:onClose() end },
             {
                 text = view.can_send == false and _("Read only") or _("Reply"),
                 enabled = view.can_send ~= false,
                 callback = function() self:typeReply(view) end,
             },
+            { text = _("Close"), callback = function() viewer:onClose() end },
         }},
         start_page = page,
         anchor_uri = anchor and ("bk:msg:" .. anchor) or nil,
