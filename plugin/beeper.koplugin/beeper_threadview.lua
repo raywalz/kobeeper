@@ -29,7 +29,7 @@ a { color: black; text-decoration: none; }
 .day { text-align: center; font-size: 0.8em; font-weight: bold; color: #444;
        margin: 0.8em 0 0.5em 0; border-top: 1px solid #aaa; padding-top: 0.25em; }
 .msg { margin: 0 0 0.7em 0; }
-.me { margin-left: 12%; border-left: 4px solid black; padding-left: 0.5em; }
+.me { border-left: 4px solid black; padding-left: 0.5em; }
 .pending { color: #555; }
 .sender { font-weight: bold; font-size: 0.78em; color: #333; margin-bottom: 0.1em; }
 .quote { font-size: 0.85em; color: #444; border-left: 2px solid #888; padding-left: 0.4em;

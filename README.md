@@ -14,7 +14,7 @@ It's a sibling of [T3 KOde](https://github.com/raywalz/t3kode), which does the s
 plugin on the e-reader, and a bridge on a computer that does the network-specific work.
 
 <img src="docs/screenshots/inbox.png" width="32%" alt="Inbox: unread chats in bold with a dot, network and time on the right">
-<img src="docs/screenshots/chat.png" width="32%" alt="A group chat: day headings, your messages indented, a grayscale photo, a quoted reply, a voice note's transcript">
+<img src="docs/screenshots/chat.png" width="32%" alt="A group chat: day headings, your messages marked with a bar, a grayscale photo, a quoted reply, a voice note's transcript">
 <img src="docs/screenshots/reply.png" width="32%" alt="Replying to a specific message, with the message quoted above the text box">
 
 ```
@@ -32,7 +32,7 @@ ids, pre-rendered HTML, and photos shrunk to grayscale.
   come first; muted ones are dimmed. The menu button switches between Inbox, Unread only,
   and Archived.
 - **Chats**: day headings, sender names (in Discord channels, each member's name in that
-  server), your own messages indented, replies with the
+  server), your own messages marked with a bar on the left, replies with the
   message they answer, reactions, photos (tap for full screen), video preview frames, and
   voice notes with their transcript when Beeper has one. **Earlier messages** at the top
   loads more. Emoji show as black-and-white pictures, using the bundled [Noto Emoji](https://fonts.google.com/noto/specimen/Noto+Emoji) font (SIL Open Font License, `NotoEmoji-OFL.txt`). Settings can switch to names instead (`(thumbs up)`).
