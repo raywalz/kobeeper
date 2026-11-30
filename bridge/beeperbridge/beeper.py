@@ -93,6 +93,11 @@ class BeeperClient:
     def info(self) -> dict:
         return self._json("GET", "/v1/info")
 
+    def list_accounts(self) -> list:
+        """The chat accounts connected in Beeper: [{accountID, network, user: {...}}]."""
+        body = self._json("GET", "/v1/accounts")
+        return body if isinstance(body, list) else (body or {}).get("items") or []
+
     def list_chats(self, limit: int = 50, cursor: str | None = None, direction: str | None = None) -> dict:
         """{items, hasMore, oldestCursor, newestCursor}, most recent activity first."""
         return self._json("GET", "/v1/chats", {"limit": limit, "cursor": cursor, "direction": direction})

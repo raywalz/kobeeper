@@ -127,6 +127,11 @@ class DemoBeeper:
             raise BeeperError("missing", "no such chat")
         return self.chats[chat_id]
 
+    def list_accounts(self):
+        with self.lock:
+            nets = {c["accountID"]: c["network"] for c in self.chats.values()}
+        return [{"accountID": a, "network": n, "user": {"displayText": "Demo"}} for a, n in nets.items()]
+
     def list_chats(self, limit=50, cursor=None, direction=None):
         with self.lock:
             chats = sorted(self.chats.values(), key=lambda c: c.get("lastActivity") or "", reverse=True)

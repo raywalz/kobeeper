@@ -34,12 +34,17 @@ differs from the `v` you pass, or after `timeout` seconds (max 120) with
 ### `GET /v1/chats?filter=inbox&limit=30`
 
 `filter`: `inbox` (not archived; the default), `unread`, `archived`, or `all`. Pinned
-chats first, then by latest activity.
+chats first, then by latest activity. `account` (optional, an `id` from `accounts`): only
+that account's chats. The body's `accounts` lists every account with chats (whatever the
+filters) as `{"id", "label"}`; the label is the network's name, plus the account's handle
+when you have more than one on that network ("Discord @sam1"). `account` echoes the one
+asked for.
 
 ```json
-{"v": 7, "filter": "inbox", "unread": 2, "more": false, "chats": [
-  {"id": "md3q74xf", "title": "Family", "network": "WhatsApp", "net": "WA", "group": true,
-   "unread": 3, "marked_unread": false, "mentions": 0, "updated": "2026-11-28T05:41:09.000Z",
+{"v": 7, "filter": "inbox", "unread": 2, "more": false, "accounts": [
+  {"id": "signal", "label": "Signal"}, {"id": "whatsapp.1555", "label": "WhatsApp"}], "chats": [
+  {"id": "md3q74xf", "title": "Family", "network": "WhatsApp", "net": "WA", "account": "whatsapp.1555",
+   "group": true, "unread": 3, "marked_unread": false, "mentions": 0, "updated": "2026-11-28T05:41:09.000Z",
    "preview": "Jo: [voice message]", "pinned": true, "muted": false, "archived": false}]}
 ```
 
@@ -48,7 +53,7 @@ last one the bridge saw. Show it prominently.
 
 ### `GET /v1/chats/wait?v=7&timeout=0&filter=inbox&limit=30`
 
-The list (as above) plus `changed`.
+The list (as above, `account` too) plus `changed`.
 
 ### `GET /v1/chats/<id>?read=1` and `?before=<cursor>`
 

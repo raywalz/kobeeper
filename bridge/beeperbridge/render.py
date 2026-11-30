@@ -279,6 +279,7 @@ def chat_row(chat: dict, sid: str) -> dict:
         "title": plain_emoji(clean_name(chat.get("title") or "")) or "Untitled chat",
         "network": chat.get("network") or "",
         "net": network_short(chat.get("network")),
+        "account": chat.get("accountID") or "",
         "group": chat.get("type") == "group",
         "unread": unread,
         "marked_unread": bool(chat.get("isMarkedUnread")),

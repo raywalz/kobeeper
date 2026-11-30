@@ -75,6 +75,38 @@ class ListTests(unittest.TestCase):
         with self.assertRaises(BridgeError):
             self.bridge.chat_list("bogus")
 
+    def test_account_filter(self):
+        body = self.bridge.chat_list("all")
+        labels = {a["label"]: a["id"] for a in body["accounts"]}
+        self.assertIn("WhatsApp", labels)
+        self.assertNotIn("account", body)
+        signal = self.bridge.chat_list("all", account=labels["Signal"])
+        self.assertEqual([c["title"] for c in signal["chats"]], ["Sam Rivera"])
+        self.assertEqual(signal["account"], labels["Signal"])
+        self.assertEqual(signal["accounts"], body["accounts"])  # still every account, to switch
+        self.assertEqual(signal["unread"], 1)
+        self.assertEqual(self.bridge.chat_list("all", account="nope")["chats"], [])
+
+    def test_two_accounts_on_one_network_are_told_apart(self):
+        with self.fake.lock:
+            self.fake.chats["!dm:dc2"] = {**self.fake.chats["!sam:signal"], "id": "!dm:dc2",
+                                          "accountID": "discord-b", "network": "Discord", "title": "Pat"}
+            self.fake.chats["!dm:dc1"] = {**self.fake.chats["!sam:signal"], "id": "!dm:dc1",
+                                          "accountID": "discord-a", "network": "Discord", "title": "Lee"}
+        self.fake.list_accounts = lambda: [
+            {"accountID": "discord-a", "network": "Discord", "user": {"username": "sam1"}},
+            {"accountID": "discord-b", "network": "Discord", "user": {"displayText": "@sam2"}},
+            {"accountID": "matrix", "network": "Beeper", "user": {"username": "ray:beeper.com"}},
+        ]
+        self.bridge.refresh_chats()
+        body = self.bridge.chat_list("all")
+        labels = {a["label"]: a["id"] for a in body["accounts"]}
+        self.assertEqual(labels["Discord @sam1"], "discord-a")
+        self.assertEqual(labels["Discord @sam2"], "discord-b")
+        self.assertIn("Signal", labels)  # one account: just the network
+        only = self.bridge.chat_list("all", account="discord-b")
+        self.assertEqual([c["title"] for c in only["chats"]], ["Pat"])
+
     def test_group_preview_names_sender_and_media_is_labelled(self):
         body = self.bridge.chat_list("all")
         self.assertEqual(by_title(body, "Family")["preview"], "Jo: [voice message]")

@@ -154,11 +154,11 @@ def make_handler(bridge: Bridge, device_token: str, restart=None):
             return {**bridge.health(), "version": __version__}
 
         def r_list(self, q):
-            return bridge.chat_list(_str(q, "filter") or "inbox", _int(q, "limit", 30, 1, 100))
+            return bridge.chat_list(_str(q, "filter") or "inbox", _int(q, "limit", 30, 1, 100), _str(q, "account"))
 
         def r_list_wait(self, q):
             changed = bridge.wait_list(_int(q, "v", 0), _int(q, "timeout", 55, 0, MAX_WAIT))
-            body = bridge.chat_list(_str(q, "filter") or "inbox", _int(q, "limit", 30, 1, 100))
+            body = bridge.chat_list(_str(q, "filter") or "inbox", _int(q, "limit", 30, 1, 100), _str(q, "account"))
             body["changed"] = changed
             return body
 

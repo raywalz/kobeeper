@@ -30,7 +30,8 @@ ids, pre-rendered HTML, and photos shrunk to grayscale.
 
 - **Inbox**: unread chats get a dot and bold, with a count, network and time. Pinned chats
   come first; muted ones are dimmed. The menu button switches between Inbox, Unread only,
-  and Archived.
+  and Archived, and with more than one account, narrows the list to one (WhatsApp, Signal, or
+  each Discord account on its own). The list remembers the account you chose.
 - **Chats**: day headings, sender names (in Discord channels, each member's name in that
   server), your own messages marked with a bar on the left, replies with the
   message they answer, reactions, photos (tap for full screen), video preview frames, and

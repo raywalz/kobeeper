@@ -28,6 +28,7 @@ MAX_TEXT = 4000
 SENT_KEEP = 600  # seconds a client_msg_id is remembered, so a retried send isn't sent twice
 PENDING_KEEP = 120  # seconds a sent message shows as "sending…" until Beeper lists it
 FILTERS = ("inbox", "unread", "archived", "all")
+ACCOUNTS_EVERY = 600  # seconds between fetches of Beeper's accounts (for their names)
 
 
 def _match_key(text: str) -> str:
@@ -116,6 +117,8 @@ class Bridge:
         self._seen = None  # (rows fingerprint, problem) when list_v last went up
         self._chats: list[dict] = []  # Beeper's chat objects, most recent first
         self._chats_at = 0.0
+        self._accounts: dict[str, dict] = {}  # accountID -> Beeper's account object
+        self._accounts_at = None  # monotonic time of the last fetch
         self.problem: str | None = None  # why Beeper can't be reached, for the device's notice
         self._send_lock = threading.Lock()
         self._sent: dict[str, tuple[float, dict]] = {}
@@ -254,10 +257,58 @@ class Bridge:
         except BeeperError:
             return chats  # the last good list, with a notice
 
-    def chat_list(self, filter: str = "inbox", limit: int = 30) -> dict:
+    def _account_objects(self, chats: list[dict]) -> dict[str, dict]:
+        """Beeper's accounts, fetched again every ACCOUNTS_EVERY seconds or when a chat names
+        one not seen yet. If Beeper won't say, the last answer (or none) does."""
+        unknown = any(c.get("accountID") and c["accountID"] not in self._accounts for c in chats)
+        due = self._accounts_at is None or time.monotonic() - self._accounts_at > ACCOUNTS_EVERY
+        if due or (unknown and time.monotonic() - self._accounts_at > 30):
+            self._accounts_at = time.monotonic()
+            try:
+                self._accounts = {a["accountID"]: a for a in self.client.list_accounts()
+                                  if isinstance(a, dict) and a.get("accountID")}
+            except (BeeperError, AttributeError, KeyError, TypeError) as e:
+                log.info("couldn't list Beeper's accounts: %s", e)
+        return self._accounts
+
+    def accounts(self, rows: list[dict]) -> list[dict]:
+        """The accounts that have chats, for choosing one: [{id, label}]. The label is the
+        network's name, with the account's handle when there's more than one on a network
+        ("Discord @sam1", "Discord @sam2")."""
+        nets: dict[str, str] = {}
+        for r in rows:
+            if r["account"]:
+                nets.setdefault(r["account"], r["network"] or r["account"])
+        per_net: dict[str, int] = {}
+        for net in nets.values():
+            per_net[net] = per_net.get(net, 0) + 1
+        out = []
+        for acc, net in nets.items():
+            label = net
+            if per_net[net] > 1:
+                user = (self._accounts.get(acc) or {}).get("user") or {}
+                handle = str(user.get("username") or "").strip()
+                if ":" in handle:  # a Matrix id, not a name people know
+                    handle = ""
+                if handle and not handle.startswith("@"):
+                    handle = "@" + handle
+                handle = handle or str(user.get("displayText") or user.get("fullName") or "").strip()
+                label = f"{net} {handle or acc}"
+            out.append({"id": acc, "label": label})
+        out.sort(key=lambda a: a["label"].casefold())
+        return out
+
+    def chat_list(self, filter: str = "inbox", limit: int = 30, account: str | None = None) -> dict:
+        """`account` (an id from the body's `accounts`) keeps only that account's chats;
+        the other filters still apply."""
         if filter not in FILTERS:
             raise BridgeError(400, f"filter is one of {', '.join(FILTERS)}")
-        rows = [render.chat_row(c, self.ids.chat(c["id"])) for c in self._current_chats()]
+        chats = self._current_chats()
+        self._account_objects(chats)
+        rows = [render.chat_row(c, self.ids.chat(c["id"])) for c in chats]
+        accounts = self.accounts(rows)
+        if account:
+            rows = [r for r in rows if r["account"] == account]
         if filter == "inbox":
             rows = [r for r in rows if not r["archived"]]
         elif filter == "unread":
@@ -269,7 +320,10 @@ class Bridge:
         rows.sort(key=lambda r: r["updated"] or "", reverse=True)
         rows.sort(key=lambda r: not r["pinned"])
         body = {"v": self.list_v, "filter": filter, "chats": rows[:limit], "more": len(rows) > limit,
-                "unread": sum(1 for r in rows if (r["unread"] or r["marked_unread"]) and not r["archived"])}
+                "unread": sum(1 for r in rows if (r["unread"] or r["marked_unread"]) and not r["archived"]),
+                "accounts": accounts}
+        if account:
+            body["account"] = account
         if self.problem:
             body["notice"] = self.problem
         if self.updater:

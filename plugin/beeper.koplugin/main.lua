@@ -367,8 +367,11 @@ function Beeper:listItems(body)
         })
     end
     if #items == 0 or (#items == 1 and str(body.notice)) then
-        table.insert(items, { text = body.filter == "unread" and _("No unread chats.")
-            or body.filter == "archived" and _("No archived chats.") or _("No chats yet.") })
+        local empty = body.filter == "unread" and _("No unread chats.")
+            or body.filter == "archived" and _("No archived chats.") or _("No chats yet.")
+        local label = self:accountLabel(body.accounts)
+        if label then empty = empty .. " (" .. label .. ")" end
+        table.insert(items, { text = empty })
     end
     if body.more == true then
         table.insert(items, {
@@ -388,16 +391,37 @@ end
 function Beeper:listTitle(body)
     local title = FILTER_TITLE[body.filter] or FILTER_TITLE.inbox
     local unread = tonumber(body.unread) or 0
+    local label = self:accountLabel(body.accounts)
+    if label then title = title .. " · " .. label end
     if body.filter == "inbox" and unread > 0 then title = T(_("%1 (%2 unread)"), title, unread) end
     return title
+end
+
+--- The account the list is narrowed to (an id from the bridge's `accounts`), or nil for
+--- all of them. Kept in the settings, so the list opens the way it was left.
+function Beeper:setAccount(account)
+    self.account = account
+    self.settings:saveSetting("account", account)
+    self.settings:flush()
+end
+
+--- The chosen account's name ("WhatsApp", "Discord @sam1"), or nil with none chosen.
+function Beeper:accountLabel(accounts)
+    local id = str(self.account)
+    if not id then return nil end
+    for _i, a in ipairs(type(accounts) == "table" and accounts or {}) do
+        if type(a) == "table" and a.id == id then return str(a.label) or id end
+    end
+    return id
 end
 
 function Beeper:showList(filter)
     filter = filter or "inbox"
     self.filter = filter
-    local params = { filter = filter, limit = LIST_LIMIT }
+    if self.account == nil then self.account = self.settings:readSetting("account") end
+    local params = { filter = filter, limit = LIST_LIMIT, account = str(self.account) }
     local ok, body = withBusy(_("Loading chats…"), function()
-        return self.api:chats(params.filter, params.limit)
+        return self.api:chats(params.filter, params.limit, params.account)
     end)
     if not ok then
         -- With no list there's no menu button, so offer the settings here; a wrong
@@ -433,7 +457,7 @@ function Beeper:showList(filter)
     end
     menu.onLeftButtonTap = function() self:showListActions() end
     Gestures.attach(menu)
-    self.list = { menu = menu, v = body.v, params = params }
+    self.list = { menu = menu, v = body.v, params = params, accounts = body.accounts }
     UIManager:show(menu)
     self:scheduleListPoll()
 end
@@ -453,13 +477,14 @@ function Beeper:refreshList(force)
     if not list then return end
     local ok, body
     if force then
-        ok, body = self.api:chats(list.params.filter, list.params.limit)
+        ok, body = self.api:chats(list.params.filter, list.params.limit, list.params.account)
     else
-        ok, body = self.api:listChangedSince(list.v, list.params.filter, list.params.limit)
+        ok, body = self.api:listChangedSince(list.v, list.params.filter, list.params.limit, list.params.account)
         if ok and body.changed ~= true then return end
     end
     if not ok or self.list ~= list then return end
     list.v = body.v
+    list.accounts = body.accounts
     local menu = list.menu
     local first = ((menu.page or 1) - 1) * (menu.perpage or 1) + 1
     menu:switchItemTable(self:listTitle(body), self:listItems(body), first)
@@ -499,23 +524,49 @@ function Beeper:showListActions()
             end,
         }}
     end
-    dialog = ButtonDialog:new{
-        title = _("KOBeeper"),
-        buttons = {
-            choice("inbox", _("Inbox")),
-            choice("unread", _("Unread only")),
-            choice("archived", _("Archived")),
-            {{ text = _("Settings"), callback = function()
-                UIManager:close(dialog)
-                self:showSettings()
-            end }},
-            {{ text = _("Reload KOBeeper"), callback = function()
-                UIManager:close(dialog)
-                self:reloadPlugin()
-            end }},
-            {{ text = _("Close"), callback = function() UIManager:close(dialog) end }},
-        },
+    local buttons = {
+        choice("inbox", _("Inbox")),
+        choice("unread", _("Unread only")),
+        choice("archived", _("Archived")),
     }
+    -- Which account: only offered when there's more than one (or one is chosen already).
+    local accounts = self.list and type(self.list.accounts) == "table" and self.list.accounts or {}
+    if #accounts > 1 or str(self.account) then
+        local current = str(self.account)
+        local function account_button(id, label)
+            return {
+                text = (current == id and "● " or "○ ") .. label,
+                callback = function()
+                    UIManager:close(dialog)
+                    if current ~= id then
+                        self:setAccount(id)
+                        self:showList(self.filter)
+                    end
+                end,
+            }
+        end
+        local row = { account_button(nil, _("All accounts")) }
+        for _i, a in ipairs(accounts) do
+            if type(a) == "table" and str(a.id) then
+                if #row == 2 then
+                    table.insert(buttons, row)
+                    row = {}
+                end
+                table.insert(row, account_button(a.id, str(a.label) or a.id))
+            end
+        end
+        table.insert(buttons, row)
+    end
+    table.insert(buttons, {{ text = _("Settings"), callback = function()
+        UIManager:close(dialog)
+        self:showSettings()
+    end }})
+    table.insert(buttons, {{ text = _("Reload KOBeeper"), callback = function()
+        UIManager:close(dialog)
+        self:reloadPlugin()
+    end }})
+    table.insert(buttons, {{ text = _("Close"), callback = function() UIManager:close(dialog) end }})
+    dialog = ButtonDialog:new{ title = _("KOBeeper"), buttons = buttons }
     UIManager:show(dialog)
 end
 

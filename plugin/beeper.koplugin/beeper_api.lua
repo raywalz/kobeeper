@@ -215,14 +215,16 @@ function Api:health()
     return (self:request("GET", "/v1/health", nil, nil, { 4, 6 }))
 end
 
---- `filter`: "inbox" (default), "unread", "archived" or "all".
-function Api:chats(filter, limit)
-    return self:request("GET", "/v1/chats", { filter = filter, limit = limit })
+--- `filter`: "inbox" (default), "unread", "archived" or "all". `account` (optional): only
+--- that account's chats, an id from the body's `accounts`.
+function Api:chats(filter, limit, account)
+    return self:request("GET", "/v1/chats", { filter = filter, limit = limit, account = account })
 end
 
 --- Quick check (no waiting) whether the chat list changed since version v.
-function Api:listChangedSince(v, filter, limit)
-    return self:request("GET", "/v1/chats/wait", { v = v, timeout = 0, filter = filter, limit = limit })
+function Api:listChangedSince(v, filter, limit, account)
+    return self:request("GET", "/v1/chats/wait",
+        { v = v, timeout = 0, filter = filter, limit = limit, account = account })
 end
 
 --- One chat: { id, title, net, group, html, images, messages, older, v, can_send }.
