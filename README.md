@@ -39,7 +39,11 @@ ids, pre-rendered HTML, and photos shrunk to grayscale.
   loads more. Emoji show as black-and-white pictures, using the bundled [Noto Emoji](https://fonts.google.com/noto/specimen/Noto+Emoji) font (SIL Open Font License, `NotoEmoji-OFL.txt`). Settings can switch to names instead (`(thumbs up)`).
 - **Replying**: **Reply** at the bottom, or tap a message's name or time and choose
   **Reply to this**. If you close the text box without sending, it keeps what you typed, and
-  so does a failed send.
+  so does a failed send. The keyboard is iPhone-style by default: four rows of bigger keys,
+  123 and #+= pages, shift for one letter (tap twice or hold for caps lock), capitals at the
+  start of a sentence, two spaces for ". ", a swipe on the space bar to move the cursor, and
+  backspace that repeats while held (letters, then words). Settings → Keyboard switches to
+  an Android (Gboard) layout, with digits in the top row's hold popups, or KOReader's own.
 - **Triage**: hold a chat in the list, or the title of an open chat, to mark it read or
   unread, or archive it. Opening a chat marks it read (Settings can turn this off).
 - **Staying current**: the list checks every 30 s and an open chat every 15 s. Neither

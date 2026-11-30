@@ -32,9 +32,10 @@ local T = require("ffi/util").template
 
 local Api = require("beeper_api")
 local Gestures = require("beeper_gestures")
+local Keyboard = require("beeper_keyboard")
 local ThreadView = require("beeper_threadview")
 
-local MODULES = { "beeper_api", "beeper_gestures", "beeper_threadview" }
+local MODULES = { "beeper_api", "beeper_gestures", "beeper_keyboard", "beeper_threadview" }
 local LIST_LIMIT = 30
 local POLL_LIST = 30 -- seconds between checks of the chat list while it's on screen
 local POLL_CHAT = 15 -- seconds between checks of an open chat
@@ -73,6 +74,23 @@ function Beeper:makeApi()
     self.api = Api.new(self.settings:readSetting("bridge_url"), self.settings:readSetting("bridge_token"),
         { emoji = self:emojiPictures() and 1 or nil })
     bridge_api = self.api
+end
+
+--- The text boxes' keyboard: "ios" (the default), "android", or "koreader" (KOReader's own).
+function Beeper:keyboardStyle()
+    return self.settings:readSetting("keyboard") or "ios"
+end
+
+local KEYBOARD_NEXT = { ios = "android", android = "koreader", koreader = "ios" }
+local KEYBOARD_NAMES = {
+    ios = _("Keyboard: iOS style"),
+    android = _("Keyboard: Android style"),
+    koreader = _("Keyboard: KOReader's"),
+}
+
+--- The InputText class for KOBeeper's text boxes (nil: KOReader's, with its keyboard).
+function Beeper:inputClass()
+    return Keyboard.inputClass(self:keyboardStyle())
 end
 
 --- Emoji as pictures (the bundled Noto Emoji font) rather than names (on unless turned off).
@@ -184,6 +202,14 @@ function Beeper:showSettings()
                 end,
             }},
             {{
+                text = KEYBOARD_NAMES[self:keyboardStyle()] or KEYBOARD_NAMES.ios,
+                callback = function()
+                    self.settings:saveSetting("keyboard", KEYBOARD_NEXT[self:keyboardStyle()] or "ios")
+                    self.settings:flush()
+                    reopen()
+                end,
+            }},
+            {{
                 text = T(_("Bridge address: %1"), (url and url ~= "") and url or _("not set")),
                 callback = function()
                     UIManager:close(dialog)
@@ -210,6 +236,7 @@ function Beeper:editSetting(key, title, hint, secret)
         input = self.settings:readSetting(key) or "",
         input_hint = hint,
         text_type = secret and "password" or nil,
+        inputtext_class = self:inputClass(),
         buttons = {{
             { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
             {
@@ -965,6 +992,8 @@ function Beeper:compose(o)
         allow_newline = true,
         width = Device.screen:getWidth(),
         use_available_height = true,
+        inputtext_class = self:inputClass(),
+        bk_prose = true, -- sentence capitals and ". " on the iOS- and Android-style keyboards
         buttons = {{
             { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
             { text = o.send_text, is_enter_default = true, callback = send },
