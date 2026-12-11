@@ -44,6 +44,13 @@ ids, pre-rendered HTML, and photos shrunk to grayscale.
   start of a sentence, two spaces for ". ", a swipe on the space bar to move the cursor, and
   backspace that repeats while held (letters, then words). Settings → Keyboard switches to
   an Android (Gboard) layout, with digits in the top row's hold popups, or KOReader's own.
+- **Dictation with a Pebble Index 01 ring** (optional): hold the ring's button and talk.
+  The words go into the open text box; else into the open chat's draft, shown as a row with
+  **Send** and **Clear**; else they wait for your next message. End a note with "send it",
+  or use double-click and hold, to send; "scratch that" clears. It needs the
+  [Index ring](https://github.com/raywalz/index-ring) service on the bridge's machine and
+  `RING_URL` in `.env`. The same ring works with T3 KOde: a note goes only to whichever app
+  is open.
 - **Triage**: hold a chat in the list, or the title of an open chat, to mark it read or
   unread, or archive it. Opening a chat marks it read (Settings can turn this off).
 - **Staying current**: the list checks every 30 s and an open chat every 15 s. Neither

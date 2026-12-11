@@ -251,4 +251,12 @@ function Api:chatAction(id, action)
     return self:requestWithRetry("POST", "/v1/chats/" .. id .. "/" .. action, nil, {})
 end
 
+--- Dictation from a Pebble Index 01 ring: { events = { {n, kind, text?, steer?} }, last }.
+--- Asking claims the notes for KO Beeper (T3 KOde won't get them). Short timeouts: it's
+--- asked every few seconds.
+function Api:ring(after)
+    return self:request("GET", "/v1/ring", { after = string.format("%d", after or 0), timeout = 0 },
+        nil, { 4, 8 })
+end
+
 return Api

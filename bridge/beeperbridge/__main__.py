@@ -52,12 +52,14 @@ def main() -> None:
         updater = Updater(enabled=os.environ.get("UPDATE_CHECK", "1").strip().lower()
                           not in ("0", "false", "off", "no"))
         bridge = Bridge(DemoBeeper(), poll=3, updater=updater)
+        bridge.ring_url = os.environ.get("RING_URL", "").strip().rstrip("/")
         label = "demo (made-up chats)"
     else:
         cfg = Config.from_env()
         host, port, token = cfg.host, cfg.port, cfg.device_token
         bridge = Bridge(BeeperClient(cfg.beeper_url, cfg.beeper_token), poll=cfg.poll, state_dir=cfg.state_dir,
                         updater=Updater(enabled=cfg.update_check))
+        bridge.ring_url = cfg.ring_url
         label = f"Beeper at {cfg.beeper_url}: {bridge.check()}"
     bridge.start()
     httpd = serve(bridge, host, port, token, restart=lambda: _restart(bridge))

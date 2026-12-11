@@ -45,7 +45,8 @@ asked for.
   {"id": "signal", "label": "Signal"}, {"id": "whatsapp.1555", "label": "WhatsApp"}], "chats": [
   {"id": "md3q74xf", "title": "Family", "network": "WhatsApp", "net": "WA", "account": "whatsapp.1555",
    "group": true, "unread": 3, "marked_unread": false, "mentions": 0, "updated": "2026-11-28T05:41:09.000Z",
-   "preview": "Jo: [voice message]", "pinned": true, "muted": false, "archived": false}]}
+   "preview": "Jo: [voice message]", "pinned": true, "muted": false, "archived": false}],
+ "ring": false}
 ```
 
 `notice` (string) is present while Beeper can't be reached; the list is then the
@@ -98,6 +99,20 @@ A retry with the same `client_msg_id` within 10 minutes isn't sent again.
 ### `POST /v1/chats/<id>/read` · `/unread` · `/archive` · `/unarchive`
 
 `{"ok": true, "v": 8}`. The list reflects the change at once.
+
+### `GET /v1/ring?after=0&timeout=0`
+
+Dictation from a Pebble Index 01 ring, passed on from the Index ring service (`RING_URL`;
+404 when it isn't set, 503 when it isn't answering). The chat list's `ring` is `true`
+when it's set. Asking claims the notes for KO Beeper, so T3 KOde won't get them too.
+
+```json
+{"events": [{"n": 1765400000123, "kind": "text", "text": "See you at six"},
+            {"n": 1765400000124, "kind": "send", "steer": true}], "last": 1765400000124}
+```
+
+`kind`: `text` (words to add), `send` (send what's there), `clear` ("scratch that"), or
+`test` (the Pebble app's test button). Pass `last` as `after` next time.
 
 ### `GET /v1/img/<id>?w=1072`
 

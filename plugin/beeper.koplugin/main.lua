@@ -39,6 +39,7 @@ local MODULES = { "beeper_api", "beeper_gestures", "beeper_keyboard", "beeper_th
 local LIST_LIMIT = 30
 local POLL_LIST = 30 -- seconds between checks of the chat list while it's on screen
 local POLL_CHAT = 15 -- seconds between checks of an open chat
+local RING_POLL = 3 -- seconds between checks for notes from an Index 01 ring, while open
 
 local FILTER_TITLE = {
     inbox = _("KOBeeper"),
@@ -487,6 +488,8 @@ function Beeper:showList(filter)
     self.list = { menu = menu, v = body.v, params = params, accounts = body.accounts }
     UIManager:show(menu)
     self:scheduleListPoll()
+    self.ring_on = body.ring == true
+    self:ringSchedule()
 end
 
 function Beeper:closeList()
@@ -512,6 +515,10 @@ function Beeper:refreshList(force)
     if not ok or self.list ~= list then return end
     list.v = body.v
     list.accounts = body.accounts
+    if body.ring ~= nil then
+        self.ring_on = body.ring == true
+        self:ringSchedule()
+    end
     local menu = list.menu
     local first = ((menu.page or 1) - 1) * (menu.perpage or 1) + 1
     menu:switchItemTable(self:listTitle(body), self:listItems(body), first)
@@ -819,15 +826,7 @@ function Beeper:showChat(view, opts)
         title = str(view.title) or _("Chat"),
         html = placeImages(html, self:fetchImages(images)),
         resource_dir = imageDir(),
-        -- Close last, as in KOReader's text viewer and dictionary popup (and T3Kode).
-        buttons = {{
-            {
-                text = view.can_send == false and _("Read only") or _("Reply"),
-                enabled = view.can_send ~= false,
-                callback = function() self:typeReply(view) end,
-            },
-            { text = _("Close"), callback = function() viewer:onClose() end },
-        }},
+        buttons = self:chatButtons(view, function() viewer:onClose() end),
         start_page = page,
         anchor_uri = anchor and ("bk:msg:" .. anchor) or nil,
         start_at_bottom = true,
@@ -910,6 +909,30 @@ function Beeper:scheduleChatPoll()
     UIManager:scheduleIn(POLL_CHAT, self.chat_poll)
 end
 
+--- Reply and Close (Close last, as in KOReader's text viewer and dictionary popup, and
+--- T3 KOde). Above them, while the chat has an unsent draft (typed, or said to the ring):
+--- the draft, to send or clear without opening the text box.
+function Beeper:chatButtons(view, close)
+    local rows = {{
+        {
+            text = view.can_send == false and _("Read only") or _("Reply"),
+            enabled = view.can_send ~= false,
+            callback = function() self:typeReply(view) end,
+        },
+        { text = _("Close"), callback = close },
+    }}
+    local draft = view.can_send ~= false and str(self.drafts[view.id])
+    if draft and draft:match("%S") then
+        local words = select(2, draft:gsub("%S+", ""))
+        table.insert(rows, 1, {
+            { text = T(_("Draft: %1 words"), words), callback = function() self:typeReply(view) end },
+            { text = _("Send"), callback = function() self:sendDraft(view) end },
+            { text = _("Clear"), callback = function() self:clearDraft(view) end },
+        })
+    end
+    return rows
+end
+
 --- Tap a message's name or time: reply to it, or see its photo.
 function Beeper:messageActions(view, m)
     local dialog
@@ -944,11 +967,14 @@ function Beeper:typeReply(view, reply_to, initial)
     self:compose{
         title = title,
         description = reply_to and ("“" .. (str(reply_to.text) or "") .. "”") or nil,
-        input = initial or self.drafts[draft_key],
+        input = self:takeHeld(initial or self.drafts[draft_key]),
         send_text = _("Send"),
         on_close = function(text, sent)
             -- Typing on an e-reader is slow: never lose what was typed.
+            local before = self.drafts[draft_key]
             self.drafts[draft_key] = (not sent and text:match("%S")) and text or nil
+            -- The chat's draft row (chatButtons) changes with it.
+            if not reply_to and self.drafts[draft_key] ~= before then self.chat_stale = true end
         end,
         on_send = function(text) self:sendMessage(view, text, reply_to) end,
     }
@@ -1000,11 +1026,13 @@ function Beeper:compose(o)
         }},
     }
     dialog.onCloseWidget = function(d)
+        if self.box and self.box.dialog == d then self.box = nil end
         if o.on_close then o.on_close(d:getInputText(), d._bk_sent) end
         InputDialog.onCloseWidget(d)
         self:endTyping(d._bk_sent)
     end
     self.typing = true
+    self.box = { dialog = dialog, send = send } -- for words from the ring
     UIManager:show(dialog)
     dialog:onShowKeyboard()
 end
@@ -1015,12 +1043,160 @@ function Beeper:endTyping(sent)
     self.typing = false
     local held = self.held_view
     self.held_view = nil
-    if sent or not held then return end
+    local stale = self.chat_stale
+    self.chat_stale = nil
+    if sent or not (held or stale) then return end
     UIManager:nextTick(function()
-        if self.view and held.id == self.view.id and not self.typing then
+        if not self.view or self.typing then return end
+        if held and held.id == self.view.id then
             self:showChat(held, { update = true })
+        elseif stale then
+            self:redrawChat()
         end
     end)
+end
+
+-- ---------------------------------------------------------------------------
+-- dictation from a Pebble Index 01 ring
+--
+-- Hold the ring's button and talk. The Index ring service on the bridge's machine takes
+-- the Pebble app's webhook; while KOBeeper is open it asks the bridge for notes every few
+-- seconds, which claims them, so T3 KOde (same ring, same service) doesn't get them too.
+-- The words go into the open text box; else into the open chat's draft, shown as a row
+-- with Send and Clear; else they're held for the next text box. A note ending in "send
+-- it", or one made with double-click and hold, sends. "Scratch that" clears.
+
+local function joinWords(a, b)
+    a = str(a) and a:gsub("%s+$", "") or ""
+    b = str(b) and b:gsub("^%s+", "") or ""
+    if a == "" then return b end
+    if b == "" then return a end
+    return a .. (a:match("\n$") and "" or " ") .. b
+end
+
+--- `text`, with any words held from the ring after it (and no longer held).
+function Beeper:takeHeld(text)
+    local held = self.ring_held
+    self.ring_held = nil
+    if not held then return text end
+    return joinWords(text, held)
+end
+
+function Beeper:ringSchedule()
+    if self.ring_poll then return end
+    self.ring_poll = function()
+        self.ring_poll = nil
+        -- Only while KOBeeper is open; opening the list again starts it again.
+        if not self.ring_on or not (self.list or self.viewer) then return end
+        if NetworkMgr:isConnected() then
+            local ok, err = pcall(function() self:ringPoll() end)
+            if not ok then logger.warn("beeper: ring poll failed", err) end
+        end
+        self:ringSchedule()
+    end
+    UIManager:scheduleIn(RING_POLL, self.ring_poll)
+end
+
+function Beeper:ringPoll()
+    -- Saved, so notes taken already don't come back after a restart. The first time,
+    -- the ring service has the last ten minutes' worth not taken by T3 KOde.
+    local after = self.ring_after or tonumber(self.settings:readSetting("ring_after")) or 0
+    self.ring_after = after
+    local ok, body, code = self.api:ring(after)
+    if not ok then
+        if code == 404 then self.ring_on = false end -- the bridge's ring was turned off
+        return
+    end
+    for _i, e in ipairs(type(body.events) == "table" and body.events or {}) do
+        if e.kind == "text" and str(e.text) then
+            self:ringText(e.text)
+        elseif e.kind == "send" then
+            self:ringSend()
+        elseif e.kind == "clear" then
+            self:ringClear()
+        elseif e.kind == "test" then
+            notify(_("Your Index 01 reached KOBeeper."), 3)
+        end
+    end
+    -- Saved after the notes are used: if KOReader stops halfway, they come again.
+    local last = tonumber(body.last) or after
+    if last ~= after then
+        self.ring_after = last
+        self.settings:saveSetting("ring_after", last)
+        self.settings:flush()
+    end
+end
+
+--- The chat the ring's words are for: the open one, if you can write in it.
+function Beeper:ringChat()
+    local view = self.view
+    if view and self.viewer and view.can_send ~= false then return view end
+end
+
+--- The open chat again, as it was (for its draft row): where you were reading, or at the end.
+function Beeper:redrawChat()
+    local viewer = self.viewer
+    if self.view and viewer and not self.typing then
+        self:showChat(self.view, { update = true, page = not viewer:atLastPage() and viewer:currentPage() or nil })
+    end
+end
+
+function Beeper:ringText(text)
+    local box = self.box
+    if box then
+        box.dialog:setInputText(joinWords(box.dialog:getInputText(), text), nil, false)
+        return
+    end
+    local view = self:ringChat()
+    if view then
+        self.drafts[view.id] = joinWords(self.drafts[view.id], text)
+        self:redrawChat()
+        return
+    end
+    self.ring_held = joinWords(self.ring_held, text)
+    notify(T(_("Held for your next message: “%1”"), self.ring_held), 4)
+end
+
+function Beeper:ringSend()
+    local box = self.box
+    if box then
+        box.send()
+        return
+    end
+    local view = self:ringChat()
+    if view and str(self.drafts[view.id]) and self.drafts[view.id]:match("%S") then
+        self:sendDraft(view)
+    elseif self.ring_held then
+        notify(_("Open a chat to send what you said."), 4)
+    end
+end
+
+function Beeper:ringClear()
+    local box = self.box
+    if box then
+        box.dialog:setInputText("", nil, false)
+        return
+    end
+    local view = self:ringChat()
+    if view and self.drafts[view.id] then
+        self:clearDraft(view)
+    elseif self.ring_held then
+        self.ring_held = nil
+        notify(_("Cleared."), 2)
+    end
+end
+
+function Beeper:sendDraft(view)
+    local text = self.drafts[view.id]
+    if not (str(text) and text:match("%S")) then return end
+    -- Kept if sending fails: sendMessage offers "Keep as draft" or "Edit and retry".
+    self.drafts[view.id] = nil
+    self:sendMessage(view, text)
+end
+
+function Beeper:clearDraft(view)
+    self.drafts[view.id] = nil
+    self:redrawChat()
 end
 
 -- ---------------------------------------------------------------------------
@@ -1240,6 +1416,7 @@ end
 
 function Beeper:onCloseWidget()
     self:stopChatPoll()
+    if self.ring_poll then UIManager:unschedule(self.ring_poll) end
     if self.list_poll then UIManager:unschedule(self.list_poll) end
 end
 
