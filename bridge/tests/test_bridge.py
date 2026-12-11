@@ -594,6 +594,37 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(next(c for c in rows if c["title"] == "Sam Rivera")["preview"], "great 🎉")
         self.assertIn("(party popper)", self.json("GET", f"/v1/chats/{sid}")[1]["html"])  # not sticky
 
+    def test_ring_passes_on_the_ring_services_notes_as_beeper(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        asked = []
+
+        class Ring(BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append(self.path)
+                data = json.dumps({"events": [{"n": 5, "kind": "text", "text": "hi"}], "last": 5}).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        self.assertEqual(self.json("GET", "/v1/ring")[0], 404)  # off
+        self.assertFalse(self.json("GET", "/v1/chats")[1]["ring"])
+        ring = ThreadingHTTPServer(("127.0.0.1", 0), Ring)
+        threading.Thread(target=ring.serve_forever, daemon=True).start()
+        try:
+            self.bridge.ring_url = f"http://127.0.0.1:{ring.server_address[1]}"
+            self.assertTrue(self.json("GET", "/v1/chats")[1]["ring"])
+            status, body = self.json("GET", "/v1/ring?after=3&timeout=0")
+            self.assertEqual((status, body["last"], body["events"][0]["text"]), (200, 5, "hi"))
+            self.assertEqual(asked, ["/v1/ring?app=beeper&after=3&timeout=0"])
+        finally:
+            ring.shutdown()
+            ring.server_close()
+        self.assertEqual(self.json("GET", "/v1/ring")[0], 503)  # the service is down
+
     def test_errors(self):
         self.assertEqual(self.json("GET", "/v1/chats/nochat99")[0], 404)
         self.assertEqual(self.json("GET", "/v1/nope")[0], 404)

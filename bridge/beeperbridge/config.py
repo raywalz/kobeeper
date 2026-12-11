@@ -47,6 +47,9 @@ class Config:
     state_dir: Path = REPO / "state"
     # Look for new KOBeeper releases on the checkout's git remote about once a day.
     update_check: bool = True
+    # The Index ring service (index-ring) on this machine, whose GET
+    # /v1/ring has dictation from a Pebble Index 01 ring. Off when empty.
+    ring_url: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -64,6 +67,7 @@ class Config:
             poll=float(env.get("POLL", "10")),
             state_dir=Path(env.get("STATE_DIR", "") or REPO / "state"),
             update_check=env.get("UPDATE_CHECK", "1").strip().lower() not in ("0", "false", "off", "no"),
+            ring_url=env.get("RING_URL", "").strip().rstrip("/"),
         )
         if not cfg.device_token and not is_loopback(cfg.host):
             raise SystemExit(f"BRIDGE_HOST={cfg.host} is reachable from other machines; set BRIDGE_TOKEN too.")

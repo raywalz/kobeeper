@@ -14,6 +14,9 @@ import logging
 import re
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from . import render
@@ -107,6 +110,7 @@ class Bridge:
         self.client = client
         self.poll = poll
         self.updater = updater  # update.Updater: release checks and self-updates
+        self.ring_url = ""  # the Index ring service's address (Config.ring_url); "" when off
         self.ids = Ids(state_dir / "ids.json" if state_dir else None)
         self.images = images or Images(client, state_dir / "images" if state_dir else None)
         self.names = Names(client)
@@ -321,7 +325,7 @@ class Bridge:
         rows.sort(key=lambda r: not r["pinned"])
         body = {"v": self.list_v, "filter": filter, "chats": rows[:limit], "more": len(rows) > limit,
                 "unread": sum(1 for r in rows if (r["unread"] or r["marked_unread"]) and not r["archived"]),
-                "accounts": accounts}
+                "accounts": accounts, "ring": bool(self.ring_url)}
         if account:
             body["account"] = account
         if self.problem:
@@ -527,6 +531,19 @@ class Bridge:
                     c.update(fields)
             rows = [render.chat_row(c, self.ids.chat(c["id"])) for c in self._chats]
         self._note_change(render.list_fingerprint(rows))
+
+    def ring(self, after: int, timeout: float) -> dict:
+        """Dictation from a Pebble Index 01 ring, from the Index ring service: the notes
+        after `after` that T3 KOde hasn't taken. Asking claims them for KO Beeper."""
+        if not self.ring_url:
+            raise BridgeError(404, "no Index ring is set up on this bridge")
+        url = f"{self.ring_url}/v1/ring?" + urllib.parse.urlencode(
+            {"app": "beeper", "after": after, "timeout": timeout})
+        try:
+            with urllib.request.urlopen(url, timeout=timeout + 10) as resp:
+                return json.loads(resp.read())
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise BridgeError(503, f"the Index ring service isn't answering: {e}") from None
 
     def health(self) -> dict:
         return {"ok": True, "list_v": self.list_v, "beeper": "ok" if not self.problem else "down",
