@@ -55,6 +55,8 @@ def make_handler(bridge: Bridge, device_token: str, restart=None):
         ("POST", re.compile(r"^/v1/chats/(\w+)/(read|unread|archive|unarchive)$"), "action"),
         ("GET", re.compile(r"^/v1/img/(\w+)(?:\.jpg)?$"), "image"),
         ("GET", re.compile(r"^/v1/ring$"), "ring"),
+        ("GET", re.compile(r"^/v1/ring/settings$"), "ring_settings"),
+        ("POST", re.compile(r"^/v1/ring/settings$"), "set_ring_settings"),
         ("GET", re.compile(r"^/v1/update$"), "update_info"),
         ("POST", re.compile(r"^/v1/update$"), "update"),
         ("GET", re.compile(r"^/v1/plugin$"), "plugin"),
@@ -182,6 +184,12 @@ def make_handler(bridge: Bridge, device_token: str, restart=None):
 
         def r_ring(self, q):
             return bridge.ring(_int(q, "after", 0, 0), _int(q, "timeout", 0, 0, 60))
+
+        def r_ring_settings(self, q):
+            return bridge.ring_settings()
+
+        def r_set_ring_settings(self, q):
+            return bridge.ring_settings(str(self._body().get("transcriber") or "") or None)
 
         def r_image(self, q, image_id):
             return bridge.images.get(image_id, _int(q, "w", 1000, 64, 4000))

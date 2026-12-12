@@ -259,4 +259,15 @@ function Api:ring(after)
         nil, { 4, 8 })
 end
 
+--- The ring service's settings, shared with the other apps that use the ring:
+--- { transcriber = "openai"|"phone", openai = bool, phone_text_seen = bool|nil }.
+function Api:ringSettings()
+    return self:request("GET", "/v1/ring/settings", nil, nil, { 4, 8 })
+end
+
+--- Whose words the ring's notes use: "openai" or "phone" (the iPhone's transcription).
+function Api:setRingTranscriber(name)
+    return self:request("POST", "/v1/ring/settings", nil, { transcriber = name }, { 4, 8 })
+end
+
 return Api
