@@ -866,6 +866,7 @@ function Beeper:showChat(view, opts)
         anchor_uri = anchor and ("bk:msg:" .. anchor) or nil,
         start_at_bottom = true,
         wide_links = { ["bk:older"] = true },
+        hold_link_prefix = "bk:msg:", -- hold a message: react, reply, who reacted
         refresh = (opts.update and old) and "ui" or "full",
         title_hold_callback = function() self:chatActions(view, true) end,
         link_callback = function(uri)
@@ -999,7 +1000,7 @@ local function reactionChoices(view, m)
     return choices
 end
 
---- Tap a message's name or time, or its reactions: react, reply, or see its photo.
+--- Hold a message, or tap its name, time or reactions: react, reply, or see its photo.
 --- The dialog lists who reacted with what.
 function Beeper:messageActions(view, m)
     local dialog

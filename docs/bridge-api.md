@@ -84,7 +84,8 @@ message a reply answers), `att`, `img`, `react`, `more`, `note`. Links:
 
 - `bk:older`: load earlier messages (`older` cursor)
 - `bk:msg:<id>`: a message's name and time, and its reactions line; the plugin offers
-  reactions, Reply to this, and who reacted
+  reactions, Reply to this, and who reacted. Each message starts with this link, so a
+  hold anywhere in a message goes to the nearest one above it
 - `bk:img:<id>`: an image; `<img src="bkimg:<id>">` is swapped by the device for its
   downloaded copy (`GET /v1/img/<id>`)
 
