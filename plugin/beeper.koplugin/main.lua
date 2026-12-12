@@ -181,9 +181,7 @@ function Beeper:showSettings()
     end
     local url = self.settings:readSetting("bridge_url")
     local token = self.settings:readSetting("bridge_token")
-    dialog = ButtonDialog:new{
-        title = _("KOBeeper settings"),
-        buttons = {
+    local rows = {
             {{
                 text = self:markReadOnOpen() and _("Opening a chat marks it read: on")
                     or _("Opening a chat marks it read: off"),
@@ -226,7 +224,12 @@ function Beeper:showSettings()
                 end,
             }},
             {{ text = _("Close"), callback = function() UIManager:close(dialog) end }},
-        },
+    }
+    local ring_row = self:ringTranscriptionRow(reopen)
+    if ring_row then table.insert(rows, #rows, ring_row) end
+    dialog = ButtonDialog:new{
+        title = _("KOBeeper settings"),
+        buttons = rows,
     }
     UIManager:show(dialog)
 end
@@ -263,6 +266,37 @@ end
 
 local function notify(text, timeout)
     UIManager:show(InfoMessage:new{ text = text, timeout = timeout or 4 })
+end
+
+--- The settings row for the ring's transcription (shared with T3 KOde, through the ring
+--- service): OpenAI, or the iPhone's own, which the Pebble app sends with each note when
+--- its "What to send" includes the transcription. Nil without a ring.
+function Beeper:ringTranscriptionRow(reopen)
+    if not self.ring_on then return nil end
+    local ok, ring = self.api:ringSettings()
+    if not ok then
+        return {{
+            text = _("Ring transcription: couldn't ask (tap to retry)"),
+            callback = reopen,
+        }}
+    end
+    local phone = ring.transcriber == "phone" or ring.openai ~= true
+    local text = phone and _("Ring transcription: iPhone") or _("Ring transcription: OpenAI")
+    -- The last note came without the phone's words: OpenAI is doing it for now.
+    if phone and ring.openai == true and ring.phone_text_seen == false then
+        text = _("Ring transcription: iPhone (none sent yet, so OpenAI)")
+    end
+    return {{
+        text = text,
+        callback = function()
+            if ring.openai ~= true then
+                return notify(_("Only the iPhone's: the ring service has no OpenAI key."), 3)
+            end
+            local done, err = self.api:setRingTranscriber(phone and "openai" or "phone")
+            if not done then return notify(err) end
+            reopen()
+        end,
+    }}
 end
 
 local function str(v)
@@ -1098,7 +1132,28 @@ function Beeper:ringSchedule()
     UIManager:scheduleIn(RING_POLL, self.ring_poll)
 end
 
+--- Whether KO Beeper is the app in front: one of its windows (the list, the chat, the
+--- box) is above every full-screen window. Another app over it (T3 KOde over the chat
+--- list, say) leaves KO Beeper alive underneath, and a note taken then would land here
+--- instead of in the box you're looking at.
+function Beeper:inFront()
+    local stack = UIManager._window_stack
+    if type(stack) ~= "table" then return true end
+    local mine = {}
+    if self.list then mine[self.list.menu] = true end
+    if self.viewer then mine[self.viewer] = true end
+    if self.box then mine[self.box.dialog] = true end
+    for i = #stack, 1, -1 do
+        local widget = stack[i].widget
+        if mine[widget] then return true end
+        if widget and widget.covers_fullscreen then return false end
+    end
+    return false
+end
+
 function Beeper:ringPoll()
+    -- Not while another app is in front: the note stays unclaimed for that app.
+    if not self:inFront() then return end
     -- Saved, so notes taken already don't come back after a restart. The first time,
     -- the ring service has the last ten minutes' worth not taken by T3 KOde.
     local after = self.ring_after or tonumber(self.settings:readSetting("ring_after")) or 0

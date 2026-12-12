@@ -625,6 +625,45 @@ class ServerTests(unittest.TestCase):
             ring.server_close()
         self.assertEqual(self.json("GET", "/v1/ring")[0], 503)  # the service is down
 
+    def test_ring_settings_go_to_the_ring_service(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        state = {"transcriber": "openai", "openai": True, "phone_text_seen": False}
+
+        class Ring(BaseHTTPRequestHandler):
+            def reply(self, status, body):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self.reply(200, state)
+
+            def do_POST(self):
+                name = json.loads(self.rfile.read(int(self.headers["content-length"])))["transcriber"]
+                if name not in ("openai", "phone"):
+                    return self.reply(400, {"error": "transcriber is one of openai, phone"})
+                state["transcriber"] = name
+                self.reply(200, state)
+
+            def log_message(self, *a):
+                pass
+
+        self.assertEqual(self.json("GET", "/v1/ring/settings")[0], 404)  # off
+        ring = ThreadingHTTPServer(("127.0.0.1", 0), Ring)
+        threading.Thread(target=ring.serve_forever, daemon=True).start()
+        try:
+            self.bridge.ring_url = f"http://127.0.0.1:{ring.server_address[1]}"
+            self.assertEqual(self.json("GET", "/v1/ring/settings")[1]["transcriber"], "openai")
+            status, body = self.json("POST", "/v1/ring/settings", {"transcriber": "phone"})
+            self.assertEqual((status, body["transcriber"]), (200, "phone"))
+            self.assertEqual(self.json("POST", "/v1/ring/settings", {"transcriber": "siri"})[0], 400)
+        finally:
+            ring.shutdown()
+            ring.server_close()
+        self.assertEqual(self.json("GET", "/v1/ring/settings")[0], 503)  # the service is down
+
     def test_errors(self):
         self.assertEqual(self.json("GET", "/v1/chats/nochat99")[0], 404)
         self.assertEqual(self.json("GET", "/v1/nope")[0], 404)
