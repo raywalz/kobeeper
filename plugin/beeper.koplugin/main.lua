@@ -1019,10 +1019,17 @@ function Beeper:messageActions(view, m)
                 self:react(view, m, c.key, c.yours)
             end })
         end
-        table.insert(rows, {{ text = _("Reply to this"), callback = function()
+        local last = {{ text = _("Reply to this"), callback = function()
             UIManager:close(dialog)
             self:typeReply(view, m)
-        end }})
+        end }}
+        if Keyboard.emoji then -- the emoji font is there, so the picker's buttons can show
+            table.insert(last, 1, { text = _("More emoji…"), callback = function()
+                UIManager:close(dialog)
+                self:pickReaction(view, m)
+            end })
+        end
+        table.insert(rows, last)
     end
     if str(m.image) then
         table.insert(rows, {{ text = _("View photo"), callback = function()
@@ -1043,6 +1050,54 @@ function Beeper:messageActions(view, m)
         title = title .. "\n\n" .. table.concat(lines, "\n")
     end
     dialog = ButtonDialog:new{ title = title, buttons = rows }
+    UIManager:show(dialog)
+end
+
+local PICK_COLUMNS, PICK_ROWS = 6, 6
+
+--- Any emoji as a reaction: the emoji keyboard's tabs (recent first), a page at a time.
+function Beeper:pickReaction(view, m, tab, page)
+    local tabs = Keyboard.emojiTabs()
+    local current = tabs[1]
+    for _i, t in ipairs(tabs) do
+        if t.tab == tab then current = t end
+    end
+    local per_page = PICK_COLUMNS * PICK_ROWS
+    local pages = math.max(1, math.ceil(#current.list / per_page))
+    page = math.max(1, math.min(page or 1, pages))
+    local dialog
+    local function go(t, p)
+        UIManager:close(dialog)
+        self:pickReaction(view, m, t, p)
+    end
+    local rows, tab_row = {}, {}
+    for _i, t in ipairs(tabs) do
+        -- The tab you're on is greyed out.
+        table.insert(tab_row, { text = t.tab, enabled = t ~= current, callback = function() go(t.tab, 1) end })
+    end
+    table.insert(rows, tab_row)
+    local row
+    for i = (page - 1) * per_page + 1, math.min(page * per_page, #current.list) do
+        if (i - 1) % PICK_COLUMNS == 0 then
+            row = {}
+            table.insert(rows, row)
+        end
+        local e = current.list[i]
+        table.insert(row, { text = e, callback = function()
+            UIManager:close(dialog)
+            Keyboard.rememberEmoji(e)
+            self:react(view, m, e)
+        end })
+    end
+    while row and #row < PICK_COLUMNS do table.insert(row, { text = "", enabled = false }) end
+    table.insert(rows, {
+        { text = "‹", enabled = page > 1, callback = function() go(current.tab, page - 1) end },
+        { text = T("%1 / %2", page, pages), enabled = false },
+        { text = "›", enabled = page < pages, callback = function() go(current.tab, page + 1) end },
+        { text = _("Cancel"), callback = function() UIManager:close(dialog) end },
+    })
+    local who = str(m.sender) and m.sender ~= "" and m.sender or _("message")
+    dialog = ButtonDialog:new{ title = T(_("React to %1"), who), buttons = rows }
     UIManager:show(dialog)
 end
 

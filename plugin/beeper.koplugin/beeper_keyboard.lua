@@ -594,6 +594,9 @@ end
 local INPUT_TEXT = { ios = inputTextFor("ios"), android = inputTextFor("android") }
 
 M.Keyboard = IosKeyboard
+-- For the reaction picker: the same tabs (recent first) and the same recent list.
+M.emojiTabs = function() return IosKeyboard.emojiTabs() end
+M.rememberEmoji = rememberEmoji
 M.InputText = INPUT_TEXT.ios
 --- The InputText class for a keyboard style ("ios", "android"); nil for KOReader's own.
 M.inputClass = function(style) return INPUT_TEXT[style] end
