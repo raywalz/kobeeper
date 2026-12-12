@@ -8,7 +8,7 @@ sends back short ids.
 - Auth: `authorization: Bearer <BRIDGE_TOKEN>` on every request when a token is set.
   The bridge refuses to listen on a non-loopback address without one.
 - Errors: `{"error": "..."}` with 400 (bad input), 401, 404 (unknown chat or image),
-  409 (replying to a message the bridge no longer knows: reopen the chat),
+  409 (replying or reacting to a message the bridge no longer knows: reopen the chat),
   413, 502 (Beeper refused), or 503 (Beeper Desktop isn't answering).
 - Chat ids are 8 characters, stable, and kept on disk, so they survive a bridge
   restart. Message ids are only valid while the bridge runs.
@@ -67,16 +67,25 @@ One chat, newest page of messages. `read=1` marks it read in Beeper first.
  "older": "cursor-or-null", "first_unread": "pvehdnug-or-null",
  "images": ["bjyhe7ky"],
  "messages": [{"id": "wdmf2bz6", "sender": "Dad", "you": false,
-               "text": "[photo] Photos from the beach yesterday", "image": "bjyhe7ky"}],
+               "text": "[photo] Photos from the beach yesterday", "image": "bjyhe7ky",
+               "reactions": [{"key": "❤️", "label": "❤", "you": true, "who": ["You", "Mum"]}]}],
+ "react_choices": [{"key": "👍", "label": "(thumbs up)"}, {"key": "❤️", "label": "❤"}],
  "html": "<div class=\"day\">Today</div><div class=\"msg\">…</div>"}
 ```
+
+A message's `reactions` (left out when there are none) groups them by emoji, in the order
+they came: `key` is Beeper's own (send it back to take yours away), `label` is it for showing
+(a name without `emoji=1`), `who` names the people, `You` first, and `you` says whether one of
+them is you. `react_choices` are the reactions to offer first (WhatsApp's six).
 
 The HTML uses these classes (styled by `beeper_threadview.lua`): `day`, `msg`, `me`
 (your own), `pending` (sent, not yet confirmed by the network), `sender`, `quote` (the
 message a reply answers), `att`, `img`, `react`, `more`, `note`. Links:
 
 - `bk:older`: load earlier messages (`older` cursor)
-- `bk:msg:<id>`: a message's name and time; the plugin offers Reply to this
+- `bk:msg:<id>`: a message's name and time, and its reactions line; the plugin offers
+  reactions, Reply to this, and who reacted. Each message starts with this link, so a
+  hold anywhere in a message goes to the nearest one above it
 - `bk:img:<id>`: an image; `<img src="bkimg:<id>">` is swapped by the device for its
   downloaded copy (`GET /v1/img/<id>`)
 
@@ -95,6 +104,15 @@ The chat (as above) plus `changed`. With `read=1`, a change also marks the chat 
 Returns the chat as it is after sending. Beeper lists a message once the network
 confirms it; until then (up to 2 minutes) it shows at the end as `You · sending…`.
 A retry with the same `client_msg_id` within 10 minutes isn't sent again.
+
+### `POST /v1/chats/<id>/react`
+
+`{"message": "<message id>", "key": "👍", "remove": true?}`
+
+Adds your reaction to a message, or with `remove`, takes it back. Returns the chat as it is
+after. Beeper lists the change once the network has it; until then (up to 2 minutes) the
+chat shows it as done. Networks that allow one reaction each (WhatsApp, Signal) replace
+your earlier one.
 
 ### `POST /v1/chats/<id>/read` · `/unread` · `/archive` · `/unarchive`
 

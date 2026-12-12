@@ -165,10 +165,10 @@ class ViewTests(unittest.TestCase):
         self.assertTrue(view["group"])
         self.assertIn('<div class="quote">Dad: [photo] Photos from the beach yesterday</div>', html)
         self.assertIn("Running late, save me a seat", html)
-        self.assertIn('<div class="react">❤</div>', html)
+        dad = next(m for m in view["messages"] if m["sender"] == "Dad")
+        self.assertIn(f'<div class="react"><a href="bk:msg:{dad["id"]}">❤</a></div>', html)
         self.assertEqual(len(view["images"]), 1)
         self.assertIn(f'src="bkimg:{view["images"][0]}"', html)
-        dad = next(m for m in view["messages"] if m["sender"] == "Dad")
         self.assertEqual(dad["image"], view["images"][0])
         self.assertIn(f'bk:msg:{dad["id"]}', html)
         # Oldest first.
@@ -233,6 +233,71 @@ class ViewTests(unittest.TestCase):
         with self.assertRaises(BridgeError) as e:
             self.bridge.chat_view("zzzzzzzz")
         self.assertEqual(e.exception.status, 404)
+
+
+class ReactionTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeBeeper()
+        self.bridge = Bridge(self.fake, poll=60)
+        self.sid = by_title(self.bridge.chat_list("all"), "Family")["id"]
+
+    def row(self, view, text):
+        return next(m for m in view["messages"] if m["text"].startswith(text))
+
+    def test_who_reacted(self):
+        view = self.bridge.chat_view(self.sid)
+        dessert = self.row(view, "Yes! I'll bring dessert")
+        self.assertEqual(dessert["reactions"], [
+            {"key": "😍", "label": "(smiling face with heart-shaped eyes)", "you": False, "who": ["Mum", "Dad"]},
+            {"key": "👍", "label": "(thumbs up)", "you": False, "who": ["Jo"]}])
+        self.assertIn("(smiling face with heart-shaped eyes) 2  (thumbs up)", view["html"])
+        photo = self.row(view, "[photo]")
+        self.assertEqual(photo["reactions"], [{"key": "❤", "label": "❤", "you": True, "who": ["You"]}])
+        self.assertNotIn("reactions", self.row(view, "Are we still on"))
+        self.assertEqual([c["key"] for c in view["react_choices"]][:2], ["👍", "❤️"])
+
+    def test_emoji_pictures(self):
+        token = render.RAW_EMOJI.set(True)
+        try:
+            view = self.bridge.chat_view(self.sid)
+        finally:
+            render.RAW_EMOJI.reset(token)
+        self.assertEqual(self.row(view, "Yes! I'll bring dessert")["reactions"][1]["label"], "👍")
+
+    def test_react_and_take_back(self):
+        view = self.bridge.chat_view(self.sid)
+        mum = self.row(view, "Are we still on")
+        after = self.bridge.react(self.sid, mum["id"], "👍")
+        self.assertEqual(self.row(after, "Are we still on")["reactions"],
+                         [{"key": "👍", "label": "(thumbs up)", "you": True, "who": ["You"]}])
+        after = self.bridge.react(self.sid, mum["id"], "👍", remove=True)
+        self.assertNotIn("reactions", self.row(after, "Are we still on"))
+        with self.assertRaises(BridgeError) as e:
+            self.bridge.react(self.sid, mum["id"], " ")
+        self.assertEqual(e.exception.status, 400)
+        with self.assertRaises(BridgeError) as e:
+            self.bridge.react(self.sid, "zzzzzzzz", "👍")
+        self.assertEqual(e.exception.status, 409)
+
+    def test_shows_your_reaction_until_beeper_lists_it(self):
+        view = self.bridge.chat_view(self.sid)
+        mum = self.row(view, "Are we still on")
+        self.fake.add_reaction = lambda *a: {"success": True}  # queued; not listed yet
+        self.fake.remove_reaction = lambda *a: {"success": True}
+        after = self.bridge.react(self.sid, mum["id"], "🙏")
+        self.assertEqual(self.row(after, "Are we still on")["reactions"][0]["who"], ["You"])
+        # Beeper lists it (with the variation selector its network uses): one, not two.
+        with self.fake.lock:
+            self.fake.messages["!fam:wa"][0]["reactions"] = [
+                {"id": "x", "reactionKey": "🙏\ufe0f", "participantID": "@me:beeper.local"}]
+        again = self.bridge.chat_view(self.sid)
+        self.assertEqual(len(self.row(again, "Are we still on")["reactions"]), 1)
+        self.assertEqual(self.bridge._reacting, {})
+        # Taking back the photo's ❤ hides it while Beeper still lists it.
+        photo = self.row(again, "[photo]")
+        after = self.bridge.react(self.sid, photo["id"], "❤", remove=True)
+        self.assertNotIn("reactions", self.row(after, "[photo]"))
+        self.assertNotIn('<div class="react"><a href="bk:msg:' + photo["id"], after["html"])
 
 
 class SendTests(unittest.TestCase):
@@ -560,6 +625,13 @@ class ServerTests(unittest.TestCase):
         status, sent = self.json("POST", f"/v1/chats/{sid}/send", {"text": "hello", "client_msg_id": "c1"})
         self.assertEqual(status, 200)
         self.assertIn("sending…", sent["html"])
+        mid = view["messages"][0]["id"]
+        status, reacted = self.json("POST", f"/v1/chats/{sid}/react", {"message": mid, "key": "👍"})
+        self.assertEqual(status, 200)
+        self.assertEqual(reacted["messages"][0]["reactions"][-1]["who"], ["You"])
+        status, _b = self.json("POST", f"/v1/chats/{sid}/react", {"message": mid, "key": "👍", "remove": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.json("POST", f"/v1/chats/{sid}/react", {"message": mid})[0], 400)
         status, body = self.json("POST", f"/v1/chats/{sid}/archive")
         self.assertEqual((status, body["ok"]), (200, True))
         status, img_ct, data = self.call("GET", f"/v1/img/{view['images'][0]}.jpg?w=300")

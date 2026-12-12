@@ -866,6 +866,7 @@ function Beeper:showChat(view, opts)
         anchor_uri = anchor and ("bk:msg:" .. anchor) or nil,
         start_at_bottom = true,
         wide_links = { ["bk:older"] = true },
+        hold_link_prefix = "bk:msg:", -- hold a message: react, reply, who reacted
         refresh = (opts.update and old) and "ui" or "full",
         title_hold_callback = function() self:chatActions(view, true) end,
         link_callback = function(uri)
@@ -880,7 +881,9 @@ function Beeper:showChat(view, opts)
         close_callback = function()
             if self.viewer == viewer then
                 self:stopChatPoll()
+                if self.uncover_check then UIManager:unschedule(self.uncover_check) end
                 self.viewer, self.view, self.earlier = nil, nil, nil
+                self.held_view, self.uncover_check = nil, nil
                 self:refreshListOnReturn()
             end
         end,
@@ -918,6 +921,39 @@ function Beeper:stopChatPoll()
     end
 end
 
+--- Whether a window is open over the chat: a menu (a message's, the emoji picker, the
+--- chat's), a photo, a notice. Drawing the chat again shows it on top of everything, so a
+--- redraw waits while one is (see redrawWhenUncovered).
+function Beeper:chatCovered()
+    local stack = UIManager._window_stack
+    if type(stack) ~= "table" or not self.viewer then return false end
+    for i = #stack, 1, -1 do
+        if stack[i].widget == self.viewer then return false end
+        if stack[i].widget then return true end
+    end
+    return false
+end
+
+--- Once nothing covers the chat, draw what was held back: a newer chat (held_view), or
+--- the same one again (chat_stale, for its draft row). The text box does this itself
+--- when it closes (endTyping).
+function Beeper:redrawWhenUncovered()
+    if self.uncover_check then return end
+    self.uncover_check = function()
+        self.uncover_check = nil
+        if not self.view or self.typing then return end
+        if self:chatCovered() then return self:redrawWhenUncovered() end
+        local held, stale = self.held_view, self.chat_stale
+        self.held_view, self.chat_stale = nil, nil
+        if held and held.id == self.view.id then
+            self:showChat(held, { update = true })
+        elseif stale or held then
+            self:redrawChat()
+        end
+    end
+    UIManager:scheduleIn(1, self.uncover_check)
+end
+
 function Beeper:scheduleChatPoll()
     self:stopChatPoll()
     local view = self.view
@@ -929,10 +965,12 @@ function Beeper:scheduleChatPoll()
             local ok, body = self.api:chatChangedSince(view.id, view.v, self:markReadOnOpen())
             if self.view ~= view then return end
             if ok and body.changed == true then
-                if self.typing then
-                    -- Don't draw over the text box; show it when the box closes.
+                if self.typing or self:chatCovered() then
+                    -- Don't draw over the text box, or a menu or photo opened from the chat
+                    -- (the new chat would cover it): show it when that closes.
                     self.held_view = body
                     view.v = body.v
+                    if not self.typing then self:redrawWhenUncovered() end
                 else
                     self:showChat(body, { update = true })
                     return
@@ -968,15 +1006,67 @@ function Beeper:chatButtons(view, close)
     return rows
 end
 
---- Tap a message's name or time: reply to it, or see its photo.
+--- The same reaction, whether or not it has the emoji variation selector (❤️ and ❤).
+local function sameReaction(a, b)
+    return (a:gsub("\239\184\143", "")) == (b:gsub("\239\184\143", ""))
+end
+
+--- What a message's dialog offers to react with: the chat's usual choices, then any
+--- other reaction already on the message (to add yours to it). Yours are ticked.
+local function reactionChoices(view, m)
+    local choices = {}
+    local function add(key, label)
+        for _i, c in ipairs(choices) do
+            if sameReaction(c.key, key) then return end
+        end
+        table.insert(choices, { key = key, label = label or key })
+    end
+    for _i, c in ipairs(view.react_choices or {}) do
+        if str(c.key) then add(c.key, str(c.label)) end
+    end
+    for _i, r in ipairs(m.reactions or {}) do
+        if str(r.key) then add(r.key, str(r.label)) end
+    end
+    for _i, c in ipairs(choices) do
+        for _j, r in ipairs(m.reactions or {}) do
+            if r.you == true and str(r.key) and sameReaction(c.key, r.key) then
+                c.key, c.yours = r.key, true -- Beeper's key, to take back exactly that one
+            end
+        end
+    end
+    return choices
+end
+
+--- Hold a message, or tap its name, time or reactions: react, reply, or see its photo.
+--- The dialog lists who reacted with what.
 function Beeper:messageActions(view, m)
     local dialog
     local rows = {}
     if view.can_send ~= false then
-        table.insert(rows, {{ text = _("Reply to this"), callback = function()
+        -- Emoji as pictures fit six to a row; their names ("(thumbs up)") two.
+        local per_row = self:emojiPictures() and 6 or 2
+        local row
+        for i, c in ipairs(reactionChoices(view, m)) do
+            if (i - 1) % per_row == 0 then
+                row = {}
+                table.insert(rows, row)
+            end
+            table.insert(row, { text = c.yours and ("✓" .. c.label) or c.label, callback = function()
+                UIManager:close(dialog)
+                self:react(view, m, c.key, c.yours)
+            end })
+        end
+        local last = {{ text = _("Reply to this"), callback = function()
             UIManager:close(dialog)
             self:typeReply(view, m)
-        end }})
+        end }}
+        if Keyboard.emoji then -- the emoji font is there, so the picker's buttons can show
+            table.insert(last, 1, { text = _("More emoji…"), callback = function()
+                UIManager:close(dialog)
+                self:pickReaction(view, m)
+            end })
+        end
+        table.insert(rows, last)
     end
     if str(m.image) then
         table.insert(rows, {{ text = _("View photo"), callback = function()
@@ -986,8 +1076,78 @@ function Beeper:messageActions(view, m)
     end
     table.insert(rows, {{ text = _("Cancel"), callback = function() UIManager:close(dialog) end }})
     local who = str(m.sender) and m.sender ~= "" and (m.sender .. ": ") or ""
-    dialog = ButtonDialog:new{ title = who .. (str(m.text) or ""), buttons = rows }
+    local title = who .. (str(m.text) or "")
+    if m.reactions and #m.reactions > 0 then
+        local lines = {}
+        for _i, r in ipairs(m.reactions) do
+            local names = {}
+            for _j, name in ipairs(r.who or {}) do table.insert(names, str(name) or "") end
+            table.insert(lines, (str(r.label) or "") .. "  " .. table.concat(names, ", "))
+        end
+        title = title .. "\n\n" .. table.concat(lines, "\n")
+    end
+    dialog = ButtonDialog:new{ title = title, buttons = rows }
     UIManager:show(dialog)
+end
+
+local PICK_COLUMNS, PICK_ROWS = 6, 6
+
+--- Any emoji as a reaction: the emoji keyboard's tabs (recent first), a page at a time.
+function Beeper:pickReaction(view, m, tab, page)
+    local tabs = Keyboard.emojiTabs()
+    local current = tabs[1]
+    for _i, t in ipairs(tabs) do
+        if t.tab == tab then current = t end
+    end
+    local per_page = PICK_COLUMNS * PICK_ROWS
+    local pages = math.max(1, math.ceil(#current.list / per_page))
+    page = math.max(1, math.min(page or 1, pages))
+    local dialog
+    local function go(t, p)
+        UIManager:close(dialog)
+        self:pickReaction(view, m, t, p)
+    end
+    local rows, tab_row = {}, {}
+    for _i, t in ipairs(tabs) do
+        -- The tab you're on is greyed out.
+        table.insert(tab_row, { text = t.tab, enabled = t ~= current, callback = function() go(t.tab, 1) end })
+    end
+    table.insert(rows, tab_row)
+    local row
+    for i = (page - 1) * per_page + 1, math.min(page * per_page, #current.list) do
+        if (i - 1) % PICK_COLUMNS == 0 then
+            row = {}
+            table.insert(rows, row)
+        end
+        local e = current.list[i]
+        table.insert(row, { text = e, callback = function()
+            UIManager:close(dialog)
+            Keyboard.rememberEmoji(e)
+            self:react(view, m, e)
+        end })
+    end
+    while row and #row < PICK_COLUMNS do table.insert(row, { text = "", enabled = false }) end
+    table.insert(rows, {
+        { text = "‹", enabled = page > 1, callback = function() go(current.tab, page - 1) end },
+        { text = T("%1 / %2", page, pages), enabled = false },
+        { text = "›", enabled = page < pages, callback = function() go(current.tab, page + 1) end },
+        { text = _("Cancel"), callback = function() UIManager:close(dialog) end },
+    })
+    local who = str(m.sender) and m.sender ~= "" and m.sender or _("message")
+    dialog = ButtonDialog:new{ title = T(_("React to %1"), who), buttons = rows }
+    UIManager:show(dialog)
+end
+
+--- Add reaction `key` to message `m`, or with `remove`, take it back.
+function Beeper:react(view, m, key, remove)
+    local ok, result = withBusy(remove and _("Removing reaction…") or _("Reacting…"), function()
+        return self.api:react(view.id, m.id, key, remove)
+    end)
+    if not ok then
+        notify(T(_("Couldn't react: %1"), result))
+        return
+    end
+    self:showChat(result, { update = true })
 end
 
 -- ---------------------------------------------------------------------------
@@ -1192,6 +1352,10 @@ end
 --- The open chat again, as it was (for its draft row): where you were reading, or at the end.
 function Beeper:redrawChat()
     local viewer = self.viewer
+    if self.view and viewer and not self.typing and self:chatCovered() then
+        self.chat_stale = true
+        return self:redrawWhenUncovered()
+    end
     if self.view and viewer and not self.typing then
         self:showChat(self.view, { update = true, page = not viewer:atLastPage() and viewer:currentPage() or nil })
     end

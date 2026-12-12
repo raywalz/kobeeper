@@ -53,6 +53,7 @@ def make_handler(bridge: Bridge, device_token: str, restart=None):
         ("GET", re.compile(r"^/v1/chats/(\w+)/wait$"), "wait"),
         ("POST", re.compile(r"^/v1/chats/(\w+)/send$"), "send"),
         ("POST", re.compile(r"^/v1/chats/(\w+)/(read|unread|archive|unarchive)$"), "action"),
+        ("POST", re.compile(r"^/v1/chats/(\w+)/react$"), "react"),
         ("GET", re.compile(r"^/v1/img/(\w+)(?:\.jpg)?$"), "image"),
         ("GET", re.compile(r"^/v1/ring$"), "ring"),
         ("GET", re.compile(r"^/v1/ring/settings$"), "ring_settings"),
@@ -178,6 +179,10 @@ def make_handler(bridge: Bridge, device_token: str, restart=None):
             b = self._body()
             return bridge.send(sid, b.get("text"), reply_to=b.get("reply_to"),
                                client_msg_id=b.get("client_msg_id"))
+
+        def r_react(self, q, sid):
+            b = self._body()
+            return bridge.react(sid, b.get("message"), b.get("key"), remove=b.get("remove") is True)
 
         def r_action(self, q, sid, action):
             return bridge.action(sid, action)

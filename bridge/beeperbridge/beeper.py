@@ -147,3 +147,12 @@ class BeeperClient:
 
     def archive(self, chat_id: str, archived: bool = True) -> dict:
         return self._json("POST", f"/v1/chats/{_path_id(chat_id)}/archive", body={"archived": archived})
+
+    def add_reaction(self, chat_id: str, message_id: str, key: str) -> dict:
+        """React to a message with `key` (an emoji, usually). Beeper queues it for the network."""
+        return self._json("POST", f"/v1/chats/{_path_id(chat_id)}/messages/{_path_id(message_id)}/reactions",
+                          body={"reactionKey": key})
+
+    def remove_reaction(self, chat_id: str, message_id: str, key: str) -> dict:
+        return self._json("DELETE", f"/v1/chats/{_path_id(chat_id)}/messages/{_path_id(message_id)}"
+                          f"/reactions/{_path_id(key)}")

@@ -61,6 +61,9 @@ local ThreadView = InputContainer:extend{
     close_callback = nil,
     title_hold_callback = nil, -- function() for a hold on the title bar
     link_callback = nil, -- function(uri) for taps on links in the HTML
+    -- A hold in the HTML goes to link_callback as the nearest link at or above it whose
+    -- uri starts with this (each message starts with a link to it), or is ignored.
+    hold_link_prefix = nil,
     resource_dir = nil, -- folder that <img src="name"> in the HTML is relative to
     covers_fullscreen = true,
 }
@@ -144,10 +147,16 @@ function ThreadView:init()
     if Device:hasKeys() then
         self.key_events = { Close = { { Device.input.group.Back } } }
     end
+    self.ges_events = {}
     if self.title_hold_callback then
-        self.ges_events = {
-            -- The title bar's own buttons (close) still get their taps and holds first.
-            HoldTitle = { GestureRange:new{ ges = "hold", range = function() return self.titlebar.dimen end } },
+        -- The title bar's own buttons (close) still get their taps and holds first.
+        self.ges_events.HoldTitle = {
+            GestureRange:new{ ges = "hold", range = function() return self.titlebar.dimen end },
+        }
+    end
+    if self.hold_link_prefix and self.link_callback then
+        self.ges_events.HoldText = {
+            GestureRange:new{ ges = "hold", range = function() return self.html_widget.dimen end },
         }
     end
 end
@@ -184,6 +193,37 @@ end
 
 function ThreadView:onHoldTitle()
     self.title_hold_callback()
+    return true
+end
+
+--- The last link starting with `prefix` on page `n` at or above `y` (nil: anywhere).
+local function lastLinkAbove(box, n, prefix, y)
+    local page = box.document:openPage(n)
+    local links = page:getPageLinks()
+    page:close()
+    local found, found_y
+    for _i, l in ipairs(links) do
+        if type(l.uri) == "string" and l.uri:sub(1, #prefix) == prefix and (not y or l.y0 <= y)
+                and (not found_y or l.y0 >= found_y) then
+            found, found_y = l.uri, l.y0
+        end
+    end
+    return found
+end
+
+function ThreadView:onHoldText(_, ges)
+    local box = self.html_widget.htmlbox_widget
+    local pos = box:getPosFromAbsPos(ges.pos)
+    if not pos then return false end
+    local uri = lastLinkAbove(box, box.page_number, self.hold_link_prefix, pos.y)
+    -- Held near the top of a page: the message may have started on an earlier one.
+    local n = box.page_number - 1
+    while not uri and n >= 1 do
+        uri = lastLinkAbove(box, n, self.hold_link_prefix)
+        n = n - 1
+    end
+    if not uri then return false end
+    self.link_callback(uri)
     return true
 end
 

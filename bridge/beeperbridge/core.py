@@ -22,7 +22,7 @@ from pathlib import Path
 from . import render
 from .beeper import BeeperError
 from .images import Images, asset_url
-from .names import Names
+from .names import Names, clean, looks_like_id
 
 log = logging.getLogger("beeperbridge.core")
 
@@ -32,6 +32,11 @@ SENT_KEEP = 600  # seconds a client_msg_id is remembered, so a retried send isn'
 PENDING_KEEP = 120  # seconds a sent message shows as "sending…" until Beeper lists it
 FILTERS = ("inbox", "unread", "archived", "all")
 ACCOUNTS_EVERY = 600  # seconds between fetches of Beeper's accounts (for their names)
+REACT_KEEP = 120  # seconds your reaction shows before Beeper lists it (or its removal)
+MAX_REACTION = 64
+# The reactions offered first (most networks have these; WhatsApp's own set).
+QUICK_REACTIONS = ("👍", "❤️", "😂", "😮", "😢", "🙏")
+ME = "\0me"  # stands for you in a reaction Beeper doesn't list yet
 
 
 def _match_key(text: str) -> str:
@@ -127,6 +132,9 @@ class Bridge:
         self._send_lock = threading.Lock()
         self._sent: dict[str, tuple[float, dict]] = {}
         self._pending: dict[str, list[tuple[float, str]]] = {}  # chat id -> [(when, text)]
+        # (chat id, message id) -> [(when, key, added)]: reactions sent, until Beeper lists them
+        self._reacting: dict[tuple[str, str], list[tuple[float, str, bool]]] = {}
+        self._react_lock = threading.Lock()  # not _send_lock: send() draws the chat holding it
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -379,6 +387,9 @@ class Bridge:
             raise _from_beeper(e) from None
         messages = render.sort_messages(page.get("items") or [])
         self.names.fix_messages(chat_id, messages)
+        me = self._self_ids(chat, messages)
+        self._show_reacting(chat_id, messages, me)
+        people = self._people(chat, messages)
         pending = [] if before else self._pending_texts(chat_id, messages)
         image_ids: list[str] = []
 
@@ -408,7 +419,8 @@ class Bridge:
             "images": list(dict.fromkeys(image_ids)),
             "older": older,
             "can_send": not chat.get("isReadOnly") and caps.get("canSendMessages", True) is not False,
-            "messages": [self._message_row(chat_id, m) for m in messages if render.visible(m)],
+            "messages": [self._message_row(chat_id, m, me, people) for m in messages if render.visible(m)],
+            "react_choices": [{"key": k, "label": render.plain_emoji(k)} for k in QUICK_REACTIONS],
         }
         # Where to start reading: the first of the unread messages from others.
         theirs = [r for r in body["messages"] if not r["you"]]
@@ -416,16 +428,121 @@ class Bridge:
         body["v"] = hashlib.sha1((title + "\0" + html).encode()).hexdigest()[:12]
         return body
 
-    def _message_row(self, chat_id: str, m: dict) -> dict:
-        """What the device needs to offer "Reply to this": who, and a line of what."""
+    def _message_row(self, chat_id: str, m: dict, me: set[str] = frozenset(), people: dict | None = None) -> dict:
+        """What the device needs to offer "Reply to this" and reactions: who, a line of what,
+        and who reacted with what."""
         images = [a for a in m.get("attachments") or [] if isinstance(a, dict) and a.get("type") == "img"]
-        return {
+        row = {
             "id": self.ids.message(chat_id, str(m.get("id"))),
             "sender": "You" if m.get("isSender") else render.plain_emoji(m.get("senderName") or ""),
             "you": bool(m.get("isSender")),
             "text": render.one_line(render.message_summary(m), 120),
             "image": render.short_id(u) if images and (u := asset_url(images[0])) else None,
         }
+        reactions = []
+        for key, who in render.reaction_groups(m):
+            yours = any(pid in me for pid in who)
+            names = [self._person(chat_id, pid, people or {}) for pid in who if pid not in me]
+            reactions.append({"key": key, "label": render.plain_emoji(key), "you": yours,
+                              "who": (["You"] if yours else []) + [render.plain_emoji(n) for n in names]})
+        if reactions:
+            row["reactions"] = reactions
+        return row
+
+    # ---- people, for reactions -------------------------------------------------------
+
+    def _self_ids(self, chat: dict, messages: list[dict]) -> set[str]:
+        """Your user ids in this chat: Beeper marks you in the participants, in your messages,
+        and in your account."""
+        me = {ME}
+        for p in (chat.get("participants") or {}).get("items") or []:
+            if isinstance(p, dict) and p.get("isSelf") and p.get("id"):
+                me.add(p["id"])
+        for m in messages:
+            if m.get("isSender") and m.get("senderID"):
+                me.add(m["senderID"])
+        user = (self._accounts.get(chat.get("accountID")) or {}).get("user") or {}
+        if isinstance(user, dict) and user.get("id"):
+            me.add(user["id"])
+        return me
+
+    def _people(self, chat: dict, messages: list[dict]) -> dict[str, str]:
+        """Names Beeper already gave: the chat's participants, and the messages' senders."""
+        people: dict[str, str] = {}
+        for p in (chat.get("participants") or {}).get("items") or []:
+            if isinstance(p, dict) and p.get("id"):
+                name = p.get("fullName") or p.get("username")
+                if isinstance(name, str) and not looks_like_id(name, p["id"]):
+                    people[p["id"]] = clean(name)
+        for m in messages:
+            sid, name = m.get("senderID"), m.get("senderName")
+            if sid and isinstance(name, str) and not m.get("isSender") and not looks_like_id(name, sid):
+                people.setdefault(sid, name)
+        return people
+
+    def _person(self, chat_id: str, user_id: str, people: dict[str, str]) -> str:
+        if not user_id:
+            return "Someone"
+        return people.get(user_id) or self.names.name(chat_id, user_id)
+
+    # ---- reactions -------------------------------------------------------------------
+
+    def _show_reacting(self, chat_id: str, messages: list[dict], me: set[str]) -> None:
+        """Reactions you sent that Beeper doesn't list yet (or still lists, for a removal),
+        shown as done, in place. An entry goes once Beeper agrees, or after REACT_KEEP."""
+        now = time.monotonic()
+        with self._react_lock:
+            for m in messages:
+                key_ = (chat_id, str(m.get("id")))
+                entries = self._reacting.get(key_)
+                if not entries:
+                    continue
+                reactions = [r for r in m.get("reactions") or [] if isinstance(r, dict)]
+                keep = []
+                for when, key, added in entries:
+                    mine = any(str(r.get("participantID")) in me and render.same_reaction(render.reaction_key(r), key)
+                               for r in reactions)
+                    if mine == added or now - when >= REACT_KEEP:
+                        continue  # Beeper has it (or it's been too long)
+                    keep.append((when, key, added))
+                    if added:
+                        reactions.append({"participantID": ME, "reactionKey": key})
+                    else:
+                        reactions = [r for r in reactions if not (
+                            str(r.get("participantID")) in me and render.same_reaction(render.reaction_key(r), key))]
+                m["reactions"] = reactions  # a new list: Beeper's message isn't changed
+                if keep:
+                    self._reacting[key_] = keep
+                else:
+                    self._reacting.pop(key_, None)
+
+    def react(self, sid: str, message, key, remove: bool = False) -> dict:
+        """Add your reaction `key` to `message` (an id from the chat's `messages`), or with
+        `remove`, take it back. Returns the chat as it is after."""
+        if not isinstance(key, str) or not key.strip():
+            raise BridgeError(400, "send `key`, the emoji to react with")
+        key = key.strip()
+        if len(key) > MAX_REACTION:
+            raise BridgeError(400, f"a reaction is at most {MAX_REACTION} characters")
+        chat_id = self._chat_id(sid)
+        found = self.ids.message_id(str(message or ""))
+        if not found or found[0] != chat_id:
+            raise BridgeError(409, "that message isn't in this chat any more; reopen the chat")
+        message_id = found[1]
+        try:
+            if remove:
+                self.client.remove_reaction(chat_id, message_id, key)
+            else:
+                self.client.add_reaction(chat_id, message_id, key)
+        except BeeperError as e:
+            raise _from_beeper(e) from None
+        with self._react_lock:
+            entries = [e for e in self._reacting.get((chat_id, message_id), [])
+                       if not render.same_reaction(e[1], key)]
+            entries.append((time.monotonic(), key, not remove))
+            self._reacting[(chat_id, message_id)] = entries
+        log.info("%s a reaction in %s", "removed" if remove else "added", sid)
+        return self.chat_view(sid)
 
     def wait_view(self, sid: str, v: str, timeout: float, read: bool = False) -> tuple[bool, dict]:
         """`read`: a chat open on the device; what arrives in it is read, so say so to Beeper."""

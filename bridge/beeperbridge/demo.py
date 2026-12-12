@@ -69,9 +69,15 @@ class DemoBeeper:
             self.messages[cid].append(m)
             return m["id"]
 
-        chat("!fam:wa", "Family", "WhatsApp", "group", unreadCount=3, isPinned=True)
+        family = [{"id": ME, "fullName": "You", "isSelf": True}] + [
+            {"id": f"@{n.lower()}:demo", "fullName": n} for n in ("Mum", "Dad", "Jo")]
+        chat("!fam:wa", "Family", "WhatsApp", "group", unreadCount=3, isPinned=True,
+             participants={"items": family, "hasMore": False, "total": 4})
         msg("!fam:wa", 60 * 26, "Mum", "Are we still on for Sunday lunch?")
-        msg("!fam:wa", 60 * 25, None, "Yes! I'll bring dessert.")
+        msg("!fam:wa", 60 * 25, None, "Yes! I'll bring dessert.",
+            reactions=[{"id": "@mum:demo", "reactionKey": "😍", "participantID": "@mum:demo"},
+                       {"id": "@dad:demo", "reactionKey": "😍", "participantID": "@dad:demo"},
+                       {"id": "@jo:demo", "reactionKey": "👍", "participantID": "@jo:demo"}])
         first = msg("!fam:wa", 50, "Dad", "Photos from the beach yesterday", type="IMAGE",
                     attachments=[{"type": "img", "id": "mxc://demo/beach", "mimeType": "image/png",
                                   "size": {"width": 480, "height": 320}, "fileName": "beach.png"}],
@@ -185,6 +191,29 @@ class DemoBeeper:
                     self._add(chat_id, chat["title"], "Sounds good 👍")
         threading.Thread(target=deliver, daemon=True).start()
         return {"chatID": chat_id, "pendingMessageID": pending}
+
+    def _message(self, chat_id, message_id):
+        for m in self.messages[chat_id]:
+            if m["id"] == message_id:
+                return m
+        raise BeeperError("missing", "no such message")
+
+    def add_reaction(self, chat_id, message_id, key):
+        with self.lock:
+            self._get(chat_id)
+            m = self._message(chat_id, message_id)
+            # One reaction each, as on WhatsApp and Signal: a new one replaces yours.
+            m["reactions"] = [r for r in m.get("reactions") or [] if r["participantID"] != ME] + [
+                {"id": ME, "reactionKey": key, "participantID": ME, "emoji": True}]
+        return {"chatID": chat_id, "messageID": message_id, "reactionKey": key, "success": True}
+
+    def remove_reaction(self, chat_id, message_id, key):
+        with self.lock:
+            self._get(chat_id)
+            m = self._message(chat_id, message_id)
+            m["reactions"] = [r for r in m.get("reactions") or []
+                              if not (r["participantID"] == ME and r["reactionKey"] == key)]
+        return {"success": True}
 
     def mark_read(self, chat_id):
         with self.lock:
