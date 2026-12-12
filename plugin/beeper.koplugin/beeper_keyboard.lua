@@ -16,6 +16,11 @@ and a period beside the space bar, and digits on the top row's corners: hold q a
 tap 1 in its popup (beside the accents), and so on. Shift, sentence capitals, ". ",
 the space-bar swipe and backspace work as on the iOS style; a space or ' on ?123 doesn't go back to the letters.
 
+The emoji key (beside 123, or ?123) opens the emoji page: three rows of emoji, and a
+row of category tabs between ABC and backspace. The first tab is the emoji you've used
+lately. Tap a tab again, or swipe left or right on the emoji, for its next or previous
+page. It's there when the bundled emoji font is (Settings: emoji as pictures).
+
 Only KOBeeper's boxes use them; the rest of KOReader keeps its own keyboard.
 --]]
 
@@ -33,6 +38,23 @@ local Screen = Device.screen
 -- U+ED35 shift, U+E76D backspace.
 local SHIFT, BACKSPACE = "\238\180\181", "\238\157\173"
 local LAYOUT_NAME = "beeper_keyboard"
+local EMOJI_KEY = "😀"
+local RECENT_TAB = "🕘"
+local RECENT_SETTING = "beeper_recent_emoji"
+local EMOJI_COLUMNS, EMOJI_ROWS = 10, 3
+local EMOJI_PAGE = EMOJI_COLUMNS * EMOJI_ROWS
+local FE0F = "\239\184\143"
+
+-- The emoji categories, as lists (beeper_emoji.lua keeps each as one string).
+local EMOJI = {}
+for _i, cat in ipairs(require("beeper_emoji")) do
+    local list = {}
+    for e in cat.list:gmatch("%S+") do table.insert(list, e) end
+    table.insert(EMOJI, { tab = cat.tab, list = list })
+end
+
+-- Set by main.lua once the emoji font is a fallback font, so the emoji keys can show.
+local M = { emoji = false }
 
 --- A letter's popup without its corner hint (iOS keys show just the letter).
 local function plain(popup)
@@ -67,7 +89,7 @@ local function same(popup, o)
 end
 
 --- iOS: one grid for every page (letters on layers 1-2, 123 on 4, #+= on 3).
-local function iosLayout()
+local function iosLayout(emoji)
     local keys = {
         row("qwertyuiop",
             { "[", "]", "{", "}", "#", "%", "^", "*", "+", "=" },
@@ -79,11 +101,15 @@ local function iosLayout()
             { ".", ",", "?", "!", "'", "°", "…" },
             { ".", ",", "?", "!", "'", "`", "*" }),
         {
-            layered({ "123", "123", "ABC", "ABC" }, { bk_role = "mode", width = 2.5 }),
+            layered({ "123", "123", "ABC", "ABC" }, { bk_role = "mode", width = emoji and 1.25 or 2.5 }),
             layered({ "space", "space", "space", "space" }, { bk_role = "space", width = 5 }),
             layered({ "return", "return", "return", "return" }, { bk_role = "return", width = 2.5 }),
         },
     }
+    if emoji then
+        table.insert(keys[4], 2, layered({ EMOJI_KEY, EMOJI_KEY, EMOJI_KEY, EMOJI_KEY },
+            { bk_role = "to_emoji", width = 1.25 }))
+    end
     table.insert(keys[3], 1, layered({ SHIFT, SHIFT, "123", "#+=" }, { bk_role = "shift", width = 1.5 }))
     table.insert(keys[3], { label = BACKSPACE, bk_role = "backspace", width = 1.5 })
     return { letters = keys, symbols = keys }
@@ -91,7 +117,7 @@ end
 
 --- Android (Gboard): the symbol pages have ten keys on their second row where the
 --- letters have nine, so letters and symbols are separate grids.
-local function androidLayout()
+local function androidLayout(emoji)
     local blank = { "", "", "", "", "", "", "", "", "", "" }
     local top = row("qwertyuiop", blank, blank)
     for i, key in ipairs(top) do
@@ -103,13 +129,17 @@ local function androidLayout()
         end
     end
     local function bottom(mode_label)
-        return {
+        local keys = {
             layered({ mode_label, mode_label, mode_label, mode_label }, { bk_role = "mode", width = 1.5 }),
             same(plain(p.com)),
-            layered({ " ", " ", " ", " " }, { bk_role = "space", width = 5 }),
+            layered({ " ", " ", " ", " " }, { bk_role = "space", width = emoji and 4 or 5 }),
             same(plain(p.prd)),
             layered({ "⮠", "⮠", "⮠", "⮠" }, { bk_role = "return", width = 1.5 }),
         }
+        if emoji then -- Gboard's emoji key, between the comma and the space bar
+            table.insert(keys, 3, layered({ EMOJI_KEY, EMOJI_KEY, EMOJI_KEY, EMOJI_KEY }, { bk_role = "to_emoji" }))
+        end
+        return keys
     end
     local letters = {
         top,
@@ -170,7 +200,7 @@ end
 function IosKeyboard:setKeyboardLayout() end
 
 function IosKeyboard:init()
-    self.grids = self.style == "android" and androidLayout() or iosLayout()
+    self.grids = self.style == "android" and androidLayout(M.emoji) or iosLayout(M.emoji)
     package.loaded["ui/data/keyboardlayouts/" .. LAYOUT_NAME] = buildLayout(self.grids.letters)
     VirtualKeyboard.init(self)
     package.loaded["ui/data/keyboardlayouts/" .. LAYOUT_NAME] = nil
@@ -183,7 +213,9 @@ end
 function IosKeyboard:addKeys()
     -- KOReader shows the caps-lock glyph on shift when shift isn't to be released.
     self.release_shift = not self.caps
-    if self.grids then
+    if self.emojimode then
+        self.KEYS = self:emojiGrid()
+    elseif self.grids then
         self.KEYS = self.symbolmode and self.grids.symbols or self.grids.letters
     end
     VirtualKeyboard.addKeys(self)
@@ -193,7 +225,9 @@ function IosKeyboard:addKeys()
             local role = self.KEYS[i][j].bk_role
             local frame = key[1]
             frame.radius = Size.radius.default
-            if not role then
+            if role == "emoji" or role == "blank" then
+                self:wireEmoji(key, self.KEYS[i][j])
+            elseif not role then
                 -- A swipe types the key, as a tap would.
                 key.swipe_callback = key.callback and function() key.callback() end
             else
@@ -201,14 +235,15 @@ function IosKeyboard:addKeys()
                 -- Gboard's space bar is a white key too.
                 local on = role == "shift" and letters and self.shiftmode
                     or role == "space" and self.style == "android"
+                    or role == "tab" and self.KEYS[i][j].tab == self.emoji_tab
                 frame.background = on and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_GRAY_D
-                self:wireKey(key, role)
+                self:wireKey(key, role, self.KEYS[i][j])
             end
         end
     end
 end
 
-function IosKeyboard:wireKey(key, role)
+function IosKeyboard:wireKey(key, role, def)
     key.hold_cb_is_popup = nil
     key.swipe_callback = nil
     key.hold_callback = nil
@@ -249,6 +284,128 @@ function IosKeyboard:wireKey(key, role)
         end
     elseif role == "return" then
         key.callback = function() self:addChar("\n") end
+    elseif role == "to_emoji" then
+        key.skiptap = true
+        key.callback = function() self:openEmoji() end
+    elseif role == "abc" then
+        key.skiptap = true
+        key.callback = function()
+            self.emojimode, self.symbolmode = false, false
+            self.shiftmode = self:wantShift()
+            self:redraw()
+        end
+    elseif role == "tab" then
+        key.skiptap = true
+        key.callback = function()
+            if def.tab == self.emoji_tab then
+                self:turnEmojiPage(1) -- the tab you're on: its next page
+            else
+                self.emoji_tab, self.emoji_page = def.tab, 1
+                self:redraw()
+            end
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- the emoji page
+
+--- The emoji you've typed lately, most recent first.
+local function recentEmoji()
+    local list = G_reader_settings:readSetting(RECENT_SETTING)
+    return type(list) == "table" and list or {}
+end
+
+local function rememberEmoji(e)
+    local list = { e }
+    for _i, old in ipairs(recentEmoji()) do
+        if old ~= e and #list < EMOJI_PAGE then table.insert(list, old) end
+    end
+    G_reader_settings:saveSetting(RECENT_SETTING, list)
+end
+
+--- The tabs: recent emoji (while there are any), then the categories.
+function IosKeyboard:emojiTabs()
+    local tabs = {}
+    local recent = recentEmoji()
+    if #recent > 0 then table.insert(tabs, { tab = RECENT_TAB, list = recent }) end
+    for _i, cat in ipairs(EMOJI) do table.insert(tabs, cat) end
+    return tabs
+end
+
+function IosKeyboard:openEmoji()
+    self.emojimode = true
+    -- Each time, start on the recent ones, if any.
+    self.emoji_tab, self.emoji_page = self:emojiTabs()[1].tab, 1
+    self:redraw()
+end
+
+function IosKeyboard:emojiGrid()
+    local tabs = self:emojiTabs()
+    local current = tabs[1]
+    for _i, t in ipairs(tabs) do
+        if t.tab == self.emoji_tab then current = t end
+    end
+    self.emoji_tab = current.tab
+    local pages = math.max(1, math.ceil(#current.list / EMOJI_PAGE))
+    self.emoji_page = math.max(1, math.min(self.emoji_page or 1, pages))
+    self.emoji_pages = pages
+
+    local grid = {}
+    local first = (self.emoji_page - 1) * EMOJI_PAGE
+    for r = 1, EMOJI_ROWS do
+        local keys = {}
+        for c = 1, EMOJI_COLUMNS do
+            local e = current.list[first + (r - 1) * EMOJI_COLUMNS + c]
+            -- The key shows the emoji without U+FE0F (the font has no use for it); it types it with.
+            local label = e and e:gsub(FE0F, "") or " "
+            table.insert(keys, same({ e or "", label = label }, { bk_role = e and "emoji" or "blank", emoji = e }))
+        end
+        table.insert(grid, keys)
+    end
+    -- ABC, the tabs, backspace: as wide as the emoji rows when they fit (up to 8 tabs).
+    local bottom = { layered({ "ABC", "ABC", "ABC", "ABC" }, { bk_role = "abc" }) }
+    local tab_width = math.min(1, (EMOJI_COLUMNS - 2) / #tabs)
+    for _i, t in ipairs(tabs) do
+        local def = { t.tab, label = t.tab }
+        if t.tab == current.tab and pages > 1 then
+            def.alt_label = self.emoji_page .. "/" .. pages
+        end
+        table.insert(bottom, same(def, { bk_role = "tab", tab = t.tab, width = tab_width }))
+    end
+    table.insert(bottom, { label = BACKSPACE, bk_role = "backspace",
+        width = EMOJI_COLUMNS - 1 - tab_width * #tabs })
+    table.insert(grid, bottom)
+    return grid
+end
+
+function IosKeyboard:turnEmojiPage(by)
+    local pages = self.emoji_pages or 1
+    if pages <= 1 then return end
+    self.emoji_page = ((self.emoji_page or 1) - 1 + by) % pages + 1
+    self:redraw()
+end
+
+function IosKeyboard:wireEmoji(key, def)
+    key.hold_cb_is_popup = nil
+    key.hold_callback = nil
+    if not def.emoji then
+        key.callback, key.swipe_callback = nil, nil
+        return
+    end
+    key.callback = function()
+        self:addChar(def.emoji)
+        rememberEmoji(def.emoji)
+    end
+    -- Swipe left for the next page, right for the one before; other swipes type, as a tap.
+    key.swipe_callback = function(ges)
+        if ges.direction == "west" then
+            self:turnEmojiPage(1)
+        elseif ges.direction == "east" then
+            self:turnEmojiPage(-1)
+        else
+            key.callback()
+        end
     end
 end
 
@@ -351,7 +508,7 @@ function IosKeyboard:wantShift()
 end
 
 function IosKeyboard:syncShift()
-    if self.symbolmode then return end
+    if self.symbolmode or self.emojimode then return end
     local want = self:wantShift()
     if want ~= self.shiftmode then
         self.shiftmode = want
@@ -408,7 +565,7 @@ end
 
 function IosKeyboard:showKeyboard(...)
     -- The box may open with text in it: start on the right case for the cursor.
-    if not self.symbolmode then
+    if not self.symbolmode and not self.emojimode then
         local want = self:wantShift()
         if want ~= self.shiftmode then
             self.shiftmode = want
@@ -436,9 +593,8 @@ end
 
 local INPUT_TEXT = { ios = inputTextFor("ios"), android = inputTextFor("android") }
 
-return {
-    Keyboard = IosKeyboard,
-    InputText = INPUT_TEXT.ios,
-    --- The InputText class for a keyboard style ("ios", "android"); nil for KOReader's own.
-    inputClass = function(style) return INPUT_TEXT[style] end,
-}
+M.Keyboard = IosKeyboard
+M.InputText = INPUT_TEXT.ios
+--- The InputText class for a keyboard style ("ios", "android"); nil for KOReader's own.
+M.inputClass = function(style) return INPUT_TEXT[style] end
+return M

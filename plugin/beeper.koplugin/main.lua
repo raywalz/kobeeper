@@ -35,7 +35,7 @@ local Gestures = require("beeper_gestures")
 local Keyboard = require("beeper_keyboard")
 local ThreadView = require("beeper_threadview")
 
-local MODULES = { "beeper_api", "beeper_gestures", "beeper_keyboard", "beeper_threadview" }
+local MODULES = { "beeper_api", "beeper_gestures", "beeper_emoji", "beeper_keyboard", "beeper_threadview" }
 local LIST_LIMIT = 30
 local POLL_LIST = 30 -- seconds between checks of the chat list while it's on screen
 local POLL_CHAT = 15 -- seconds between checks of an open chat
@@ -123,6 +123,7 @@ function Beeper:setupEmojiFont()
             -- Faces already in use keep their list of fallbacks: make them look again.
             for _k, face in pairs(Font.faces or {}) do face.fallbacks = nil end
         end
+        Keyboard.emoji = true -- the keyboards' emoji keys can show now
     end
     self.emoji_font_path = font
 end

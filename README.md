@@ -42,7 +42,9 @@ ids, pre-rendered HTML, and photos shrunk to grayscale.
   so does a failed send. The keyboard is iPhone-style by default: four rows of bigger keys,
   123 and #+= pages, shift for one letter (tap twice or hold for caps lock), capitals at the
   start of a sentence, two spaces for ". ", a swipe on the space bar to move the cursor, and
-  backspace that repeats while held (letters, then words). Settings → Keyboard switches to
+  backspace that repeats while held (letters, then words). The emoji key beside 123 opens
+  about 1,100 emoji in categories, with the ones you've used lately first; tap a category
+  again or swipe sideways on the emoji for its next page. Settings → Keyboard switches to
   an Android (Gboard) layout, with digits in the top row's hold popups, or KOReader's own.
 - **Dictation with a Pebble Index 01 ring** (optional): hold the ring's button and talk.
   The words go into the open text box; else into the open chat's draft, shown as a row with
