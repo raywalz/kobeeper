@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__, render
 from .core import Bridge, BridgeError
+from .files import FileError
 from .images import ImageError
 from .update import UpdateError, plugin_file, plugin_manifest
 
@@ -55,6 +56,7 @@ def make_handler(bridge: Bridge, device_token: str, restart=None):
         ("POST", re.compile(r"^/v1/chats/(\w+)/(read|unread|archive|unarchive)$"), "action"),
         ("POST", re.compile(r"^/v1/chats/(\w+)/react$"), "react"),
         ("GET", re.compile(r"^/v1/img/(\w+)(?:\.jpg)?$"), "image"),
+        ("GET", re.compile(r"^/v1/file/(\w+)(?:\.pdf)?$"), "file"),
         ("GET", re.compile(r"^/v1/ring$"), "ring"),
         ("GET", re.compile(r"^/v1/ring/settings$"), "ring_settings"),
         ("POST", re.compile(r"^/v1/ring/settings$"), "set_ring_settings"),
@@ -136,7 +138,7 @@ def make_handler(bridge: Bridge, device_token: str, restart=None):
                             self._send_bytes(*result)
                         else:
                             self._send(200, result)
-                    except (BridgeError, ImageError) as e:
+                    except (BridgeError, ImageError, FileError) as e:
                         self._send(e.status, {"error": str(e)})
                     except UpdateError as e:
                         self._send(409, {"error": str(e)})
@@ -198,6 +200,9 @@ def make_handler(bridge: Bridge, device_token: str, restart=None):
 
         def r_image(self, q, image_id):
             return bridge.images.get(image_id, _int(q, "w", 1000, 64, 4000))
+
+        def r_file(self, q, file_id):
+            return bridge.files.get(file_id)
 
         def _updater(self):
             if not bridge.updater:

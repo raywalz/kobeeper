@@ -37,6 +37,32 @@ def _png(width: int, height: int, seed: int) -> bytes:
         + chunk(b"IEND", b"")
 
 
+def _pdf(pages: list[list[str]]) -> bytes:
+    """A small stdlib-only PDF: each page a few lines of Helvetica, standing in for a document."""
+    n = len(pages)
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [" + b" ".join(b"%d 0 R" % (4 + 2 * i) for i in range(n))
+            + b"] /Count %d >>" % n,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    for i, lines in enumerate(pages):
+        text = b"BT /F1 14 Tf 72 740 Td 20 TL " + b" ".join(
+            b"(" + line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)").encode("latin-1")
+            + b") Tj T*" for line in lines) + b" ET"
+        objs.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                    b"/Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>" % (5 + 2 * i))
+        objs.append(b"<< /Length %d >>\nstream\n" % len(text) + text + b"\nendstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for num, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % num + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
 def _ts(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
@@ -46,7 +72,10 @@ class DemoBeeper:
         self.lock = threading.Lock()
         self.reply_delay = reply_delay
         self.counter = 0
-        self.assets = {"mxc://demo/beach": _png(480, 320, 3), "mxc://demo/dog": _png(320, 400, 7)}
+        self.assets = {"mxc://demo/beach": _png(480, 320, 3), "mxc://demo/dog": _png(320, 400, 7),
+                       "mxc://demo/notes": _pdf([
+                           ["Release notes", "", "- Faster sync", "- Fewer refreshes on e-ink"],
+                           ["Known issues", "", "- None yet. Tell Priya if you find one."]])}
         now = datetime.now(timezone.utc)
         self.chats: dict[str, dict] = {}
         self.messages: dict[str, list[dict]] = {}
@@ -111,7 +140,7 @@ class DemoBeeper:
             msg("!work:slack", 200 - i * 30, who, text)
         msg("!work:slack", 90, "Priya", type="FILE",
             attachments=[{"type": "unknown", "id": "mxc://demo/notes", "fileName": "release-notes.pdf",
-                          "fileSize": 182000}])
+                          "mimeType": "application/pdf", "fileSize": 182000}])
 
         chat("!self:imsg", "Note to self", "iMessage")
         msg("!self:imsg", 60 * 24 * 9, None, "Buy batteries for the smoke alarm")
@@ -160,7 +189,8 @@ class DemoBeeper:
     def serve_asset(self, url):
         if url not in self.assets:
             raise BeeperError("missing", "no such asset")
-        return self.assets[url], "image/png"
+        data = self.assets[url]
+        return data, "application/pdf" if data.startswith(b"%PDF") else "image/png"
 
     def _add(self, chat_id, sender, text, **kw):
         self.counter += 1

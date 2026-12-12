@@ -16,6 +16,7 @@ from beeperbridge import render
 from beeperbridge.beeper import BeeperError
 from beeperbridge.core import Bridge, BridgeError
 from beeperbridge.demo import DemoBeeper, _png
+from beeperbridge.files import FileError, Files, size_text
 from beeperbridge.images import Images, asset_url
 from beeperbridge.install import InstallError, install, write_settings
 from beeperbridge.server import serve
@@ -184,7 +185,13 @@ class ViewTests(unittest.TestCase):
 
     def test_files_and_paging(self):
         view = self.bridge.chat_view(self.sid("#launch (rocket)"))
-        self.assertIn("[file: release-notes.pdf, 177 KB]", view["html"])
+        # A PDF is a link the device opens; other files stay a line of text.
+        self.assertEqual(len(view["files"]), 1)
+        self.assertIn(f'<a href="bk:file:{view["files"][0]}">release-notes.pdf<br/>', view["html"])
+        self.assertIn("PDF, 177 KB · tap to open", view["html"])
+        data, ctype = self.bridge.files.get(view["files"][0])
+        self.assertEqual(ctype, "application/pdf")
+        self.assertTrue(data.startswith(b"%PDF-"))
         self.assertFalse(view["older"])  # 5 messages, one page
         with self.fake.lock:
             for i in range(8):
@@ -524,6 +531,39 @@ class ImageTests(unittest.TestCase):
             self.assertGreater(im.getpixel((5, 5)), 240)
 
 
+class FileTests(unittest.TestCase):
+    def test_only_pdfs_beeper_can_serve_are_links(self):
+        files = Files(FakeBeeper())
+        self.assertIsNone(files.ref({"type": "unknown", "id": "mxc://a/b", "fileName": "notes.docx"}))
+        self.assertIsNone(files.ref({"type": "unknown", "srcURL": "https://cdn/x.pdf", "fileName": "x.pdf"}))
+        ref = files.ref({"type": "unknown", "id": "mxc://a/b", "mimeType": "application/pdf"})
+        self.assertIn("document.pdf", ref)
+        ref = files.ref({"type": "unknown", "id": "mxc://a/c", "fileName": "Big <Plan>.PDF",
+                         "fileSize": 5 * 1024 * 1024})
+        self.assertIn("Big &lt;Plan&gt;.PDF", ref)
+        self.assertIn("PDF, 5.0 MB", ref)
+        html = render.attachment_html({"type": "unknown", "id": "mxc://a/d", "fileName": "a.zip",
+                                       "fileSize": 4096}, lambda a, alt: None, files.ref)
+        self.assertEqual(html, '<p class="att">[file: a.zip, 4 KB]</p>')
+
+    def test_something_else_named_pdf_isnt_sent(self):
+        fake = FakeBeeper()
+        fake.assets["mxc://a/fake"] = b"<html>not a pdf</html>"
+        files = Files(fake)
+        ref = files.ref({"type": "unknown", "id": "mxc://a/fake", "fileName": "x.pdf"})
+        file_id = ref.split("bk:file:")[1].split('"')[0]
+        with self.assertRaises(FileError) as e:
+            files.get(file_id)
+        self.assertEqual(e.exception.status, 415)
+        with self.assertRaises(FileError) as e:
+            files.get("unknown1")
+        self.assertEqual(e.exception.status, 404)
+
+    def test_sizes(self):
+        self.assertEqual([size_text(n) for n in (None, 0, 100, 182000, 2.5 * 1024 * 1024)],
+                         ["", "", "1 KB", "177 KB", "2.5 MB"])
+
+
 class RenderTests(unittest.TestCase):
     def test_network_short(self):
         self.assertEqual(render.network_short("WhatsApp"), "WA")
@@ -637,6 +677,13 @@ class ServerTests(unittest.TestCase):
         status, img_ct, data = self.call("GET", f"/v1/img/{view['images'][0]}.jpg?w=300")
         converts = self.bridge.images.pillow or self.bridge.images.converter
         self.assertEqual((status, img_ct), (200, "image/jpeg" if converts else "image/png"))
+        launch = next(c["id"] for c in self.json("GET", "/v1/chats?filter=all")[1]["chats"]
+                      if c["title"] == "#launch (rocket)")
+        pdf = self.json("GET", f"/v1/chats/{launch}")[1]["files"][0]
+        status, pdf_ct, data = self.call("GET", f"/v1/file/{pdf}.pdf")
+        self.assertEqual((status, pdf_ct), (200, "application/pdf"))
+        self.assertTrue(data.startswith(b"%PDF-"))
+        self.assertEqual(self.json("GET", "/v1/file/unknown1")[0], 404)
         status, waited = self.json("GET", f"/v1/chats/wait?v=0&timeout=0")
         self.assertTrue(waited["changed"])
 

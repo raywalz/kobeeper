@@ -7,6 +7,7 @@ plugin's CSS knows (see beeper_threadview.lua), links as `bk:` URIs the plugin h
 - bk:msg:<id>         a message (tap for Reply to this)
 - bk:img:<id>         an image (tap to view full screen); <img src="bkimg:<id>"> is
                       swapped by the device for its downloaded copy
+- bk:file:<id>        a PDF (tap to read it on the device)
 """
 
 from __future__ import annotations
@@ -392,8 +393,9 @@ def _duration(seconds) -> str:
     return f" {s // 60}:{s % 60:02d}"
 
 
-def attachment_html(att: dict, image_ref) -> str:
-    """`image_ref(att, alt)` registers an image and returns its HTML, or None."""
+def attachment_html(att: dict, image_ref, file_ref=None) -> str:
+    """`image_ref(att, alt)` registers an image and returns its HTML, or None;
+    `file_ref(att)` does the same for a document the device can open (a PDF)."""
     kind = att.get("type")
     name = att.get("fileName") or ""
     if att.get("isVoiceNote") or kind == "audio":
@@ -412,6 +414,9 @@ def attachment_html(att: dict, image_ref) -> str:
         ref = image_ref({**att, "_poster": True}, "video") if att.get("posterImg") else None
         label = f'<p class="att">[video{_duration(att.get("duration"))}]</p>'
         return (ref or "") + label
+    ref = file_ref(att) if file_ref else None
+    if ref:
+        return ref
     size = att.get("fileSize")
     size_text = f", {int(size) // 1024} KB" if isinstance(size, (int, float)) and size else ""
     return f'<p class="att">[file: {esc(name or "attachment")}{size_text}]</p>'
@@ -432,7 +437,8 @@ def send_status_label(m: dict) -> str | None:
     return None
 
 
-def message_html(m: dict, mid: str, *, image_ref, quote: dict | None, show_sender: bool) -> str:
+def message_html(m: dict, mid: str, *, image_ref, quote: dict | None, show_sender: bool,
+                 file_ref=None) -> str:
     you = bool(m.get("isSender"))
     dt = parse_time(m.get("timestamp"))
     head = []
@@ -456,7 +462,7 @@ def message_html(m: dict, mid: str, *, image_ref, quote: dict | None, show_sende
     else:
         for att in m.get("attachments") or []:
             if isinstance(att, dict):
-                body.append(attachment_html(att, image_ref))
+                body.append(attachment_html(att, image_ref, file_ref))
         text = message_text(m)
         if text:
             if str(m.get("type") or "").upper() == "NOTICE":
@@ -471,7 +477,7 @@ def message_html(m: dict, mid: str, *, image_ref, quote: dict | None, show_sende
 
 
 def chat_html(messages: list[dict], ids, *, image_ref, older: bool,
-              pending: list[str] = (), now: datetime | None = None) -> str:
+              pending: list[str] = (), now: datetime | None = None, file_ref=None) -> str:
     """The chat as HTML, oldest first. `ids(message)` gives a message's short id."""
     by_id = {m.get("id"): m for m in messages}
     out = []
@@ -494,7 +500,8 @@ def chat_html(messages: list[dict], ids, *, image_ref, older: bool,
         gap = bool(dt and last_time and (dt - last_time).total_seconds() > 600)
         show_sender = sender != last_sender or gap
         quote = by_id.get(m.get("linkedMessageID")) if m.get("linkedMessageID") else None
-        out.append(message_html(m, ids(m), image_ref=image_ref, quote=quote, show_sender=show_sender))
+        out.append(message_html(m, ids(m), image_ref=image_ref, quote=quote, show_sender=show_sender,
+                                file_ref=file_ref))
         last_sender, last_time = sender, dt
     for text in pending:
         out.append(f'<div class="msg me pending"><div class="sender">You · sending…</div>'

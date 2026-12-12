@@ -40,6 +40,9 @@ a { color: black; text-decoration: none; }
 img { max-width: 100%; }
 img.sticker { max-width: 35%; }
 .note { color: #444; font-style: italic; }
+.file { margin: 0.2em 0 0.3em 0; }
+.file a { display: block; border: 2px solid black; padding: 0.5em 0.6em; font-weight: bold; }
+.fileinfo { font-weight: normal; font-size: 0.8em; color: #444; }
 @font-face { font-family: 'KOBeeper Emoji'; src: url('kobeeper-emoji.ttf'); }
 .emo { font-family: 'KOBeeper Emoji'; }
 .more { text-align: center; margin-bottom: 0.9em; }
