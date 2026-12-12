@@ -246,6 +246,14 @@ function Api:send(id, text, reply_to)
     })
 end
 
+--- React to `message` (an id from the chat's `messages`) with emoji `key`, or with
+--- `remove`, take that reaction back. Returns the chat as it is after.
+function Api:react(id, message, key, remove)
+    return self:requestWithRetry("POST", "/v1/chats/" .. id .. "/react", nil, {
+        message = message, key = key, remove = remove and true or nil,
+    })
+end
+
 --- `action`: "read", "unread", "archive" or "unarchive".
 function Api:chatAction(id, action)
     return self:requestWithRetry("POST", "/v1/chats/" .. id .. "/" .. action, nil, {})

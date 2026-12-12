@@ -352,17 +352,36 @@ def visible(m: dict) -> bool:
     return str(m.get("type") or "").upper() != "REACTION"
 
 
-def _reactions(m: dict) -> str:
-    counts: dict[str, int] = {}
-    for r in m.get("reactions") or []:
-        if isinstance(r, dict):
-            key = r.get("reactionKey") or r.get("emoji") or r.get("key") or ""
-            if key:
-                counts[key] = counts.get(key, 0) + 1
-    if not counts:
+def reaction_key(r) -> str:
+    if not isinstance(r, dict):
         return ""
-    parts = [k if n == 1 else f"{k} {n}" for k, n in counts.items()]
-    return '<div class="react">' + esc("  ".join(parts)) + "</div>"
+    key = r.get("reactionKey") or r.get("key") or ""
+    return key if isinstance(key, str) else ""
+
+
+def same_reaction(a: str, b: str) -> bool:
+    """❤️ and ❤ are the same reaction (networks differ on the variation selector)."""
+    return a.replace("\ufe0f", "") == b.replace("\ufe0f", "")
+
+
+def reaction_groups(m: dict) -> list[tuple[str, list[str]]]:
+    """[(key, [participant ids])], in the order each key first appears."""
+    groups: dict[str, list[str]] = {}
+    for r in m.get("reactions") or []:
+        key = reaction_key(r)
+        if key:
+            match = next((k for k in groups if same_reaction(k, key)), key)
+            groups.setdefault(match, []).append(str(r.get("participantID") or ""))
+    return list(groups.items())
+
+
+def _reactions(m: dict, mid: str) -> str:
+    """The reactions as one line ("❤ 2  👍"), a link to the message: tapping it shows who."""
+    groups = reaction_groups(m)
+    if not groups:
+        return ""
+    parts = [k if len(who) == 1 else f"{k} {len(who)}" for k, who in groups]
+    return f'<div class="react"><a href="bk:msg:{mid}">' + esc("  ".join(parts)) + "</a></div>"
 
 
 def _duration(seconds) -> str:
@@ -448,7 +467,7 @@ def message_html(m: dict, mid: str, *, image_ref, quote: dict | None, show_sende
             kind = TYPE_LABEL.get(str(m.get("type") or "").upper())
             body.append(f"<p><i>[{esc(kind or 'message')}]</i></p>")
     cls = "msg me" if you else "msg"
-    return f'<div class="{cls}">{label}{"".join(body)}{_reactions(m)}</div>'
+    return f'<div class="{cls}">{label}{"".join(body)}{_reactions(m, mid)}</div>'
 
 
 def chat_html(messages: list[dict], ids, *, image_ref, older: bool,

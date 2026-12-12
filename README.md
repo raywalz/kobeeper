@@ -37,6 +37,9 @@ ids, pre-rendered HTML, and photos shrunk to grayscale.
   message they answer, reactions, photos (tap for full screen), video preview frames, and
   voice notes with their transcript when Beeper has one. **Earlier messages** at the top
   loads more. Emoji show as black-and-white pictures, using the bundled [Noto Emoji](https://fonts.google.com/noto/specimen/Noto+Emoji) font (SIL Open Font License, `NotoEmoji-OFL.txt`). Settings can switch to names instead (`(thumbs up)`).
+- **Reactions**: tap a message's name or time, or its reactions, to react (👍 ❤️ 😂 😮 😢 🙏,
+  or any emoji already on it) and to see who reacted with what. Tap one of yours (ticked)
+  to take it back.
 - **Replying**: **Reply** at the bottom, or tap a message's name or time and choose
   **Reply to this**. If you close the text box without sending, it keeps what you typed, and
   so does a failed send. The keyboard is iPhone-style by default: four rows of bigger keys,

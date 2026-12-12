@@ -968,11 +968,56 @@ function Beeper:chatButtons(view, close)
     return rows
 end
 
---- Tap a message's name or time: reply to it, or see its photo.
+--- The same reaction, whether or not it has the emoji variation selector (❤️ and ❤).
+local function sameReaction(a, b)
+    return (a:gsub("\239\184\143", "")) == (b:gsub("\239\184\143", ""))
+end
+
+--- What a message's dialog offers to react with: the chat's usual choices, then any
+--- other reaction already on the message (to add yours to it). Yours are ticked.
+local function reactionChoices(view, m)
+    local choices = {}
+    local function add(key, label)
+        for _i, c in ipairs(choices) do
+            if sameReaction(c.key, key) then return end
+        end
+        table.insert(choices, { key = key, label = label or key })
+    end
+    for _i, c in ipairs(view.react_choices or {}) do
+        if str(c.key) then add(c.key, str(c.label)) end
+    end
+    for _i, r in ipairs(m.reactions or {}) do
+        if str(r.key) then add(r.key, str(r.label)) end
+    end
+    for _i, c in ipairs(choices) do
+        for _j, r in ipairs(m.reactions or {}) do
+            if r.you == true and str(r.key) and sameReaction(c.key, r.key) then
+                c.key, c.yours = r.key, true -- Beeper's key, to take back exactly that one
+            end
+        end
+    end
+    return choices
+end
+
+--- Tap a message's name or time, or its reactions: react, reply, or see its photo.
+--- The dialog lists who reacted with what.
 function Beeper:messageActions(view, m)
     local dialog
     local rows = {}
     if view.can_send ~= false then
+        -- Emoji as pictures fit six to a row; their names ("(thumbs up)") two.
+        local per_row = self:emojiPictures() and 6 or 2
+        local row
+        for i, c in ipairs(reactionChoices(view, m)) do
+            if (i - 1) % per_row == 0 then
+                row = {}
+                table.insert(rows, row)
+            end
+            table.insert(row, { text = c.yours and ("✓" .. c.label) or c.label, callback = function()
+                UIManager:close(dialog)
+                self:react(view, m, c.key, c.yours)
+            end })
+        end
         table.insert(rows, {{ text = _("Reply to this"), callback = function()
             UIManager:close(dialog)
             self:typeReply(view, m)
@@ -986,8 +1031,30 @@ function Beeper:messageActions(view, m)
     end
     table.insert(rows, {{ text = _("Cancel"), callback = function() UIManager:close(dialog) end }})
     local who = str(m.sender) and m.sender ~= "" and (m.sender .. ": ") or ""
-    dialog = ButtonDialog:new{ title = who .. (str(m.text) or ""), buttons = rows }
+    local title = who .. (str(m.text) or "")
+    if m.reactions and #m.reactions > 0 then
+        local lines = {}
+        for _i, r in ipairs(m.reactions) do
+            local names = {}
+            for _j, name in ipairs(r.who or {}) do table.insert(names, str(name) or "") end
+            table.insert(lines, (str(r.label) or "") .. "  " .. table.concat(names, ", "))
+        end
+        title = title .. "\n\n" .. table.concat(lines, "\n")
+    end
+    dialog = ButtonDialog:new{ title = title, buttons = rows }
     UIManager:show(dialog)
+end
+
+--- Add reaction `key` to message `m`, or with `remove`, take it back.
+function Beeper:react(view, m, key, remove)
+    local ok, result = withBusy(remove and _("Removing reaction…") or _("Reacting…"), function()
+        return self.api:react(view.id, m.id, key, remove)
+    end)
+    if not ok then
+        notify(T(_("Couldn't react: %1"), result))
+        return
+    end
+    self:showChat(result, { update = true })
 end
 
 -- ---------------------------------------------------------------------------
