@@ -35,7 +35,8 @@ ids, pre-rendered HTML, and photos shrunk to grayscale.
 - **Chats**: day headings, sender names (in Discord channels, each member's name in that
   server), your own messages marked with a bar on the left, replies with the
   message they answer, reactions, photos (tap for full screen), video preview frames, and
-  voice notes with their transcript when Beeper has one. **Earlier messages** at the top
+  voice notes with their transcript when Beeper has one. Tap a PDF to read it a page at a
+  time (tap the sides or swipe to turn, pinch to zoom). **Earlier messages** at the top
   loads more. Emoji show as black-and-white pictures, using the bundled [Noto Emoji](https://fonts.google.com/noto/specimen/Noto+Emoji) font (SIL Open Font License, `NotoEmoji-OFL.txt`). Settings can switch to names instead (`(thumbs up)`).
 - **Reactions**: hold a message (or tap its name, time or reactions) to react with 👍 ❤️ 😂
   😮 😢 🙏 or any emoji already on it, or **More emoji…** for every emoji the emoji keyboard

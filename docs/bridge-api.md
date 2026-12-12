@@ -9,7 +9,7 @@ sends back short ids.
   The bridge refuses to listen on a non-loopback address without one.
 - Errors: `{"error": "..."}` with 400 (bad input), 401, 404 (unknown chat or image),
   409 (replying or reacting to a message the bridge no longer knows: reopen the chat),
-  413, 502 (Beeper refused), or 503 (Beeper Desktop isn't answering).
+  413, 415 (a "PDF" that isn't one), 502 (Beeper refused), or 503 (Beeper Desktop isn't answering).
 - Chat ids are 8 characters, stable, and kept on disk, so they survive a bridge
   restart. Message ids are only valid while the bridge runs.
 - Emoji: by default they arrive as their names (`👍` → `(thumbs up)`), since KOReader's fonts have none.
@@ -65,7 +65,7 @@ One chat, newest page of messages. `read=1` marks it read in Beeper first.
 {"id": "md3q74xf", "title": "Family", "network": "WhatsApp", "net": "WA", "group": true,
  "archived": false, "unread": 0, "v": "8a5e2487d914", "can_send": true,
  "older": "cursor-or-null", "first_unread": "pvehdnug-or-null",
- "images": ["bjyhe7ky"],
+ "images": ["bjyhe7ky"], "files": [],
  "messages": [{"id": "wdmf2bz6", "sender": "Dad", "you": false,
                "text": "[photo] Photos from the beach yesterday", "image": "bjyhe7ky",
                "reactions": [{"key": "❤️", "label": "❤", "you": true, "who": ["You", "Mum"]}]}],
@@ -80,7 +80,7 @@ them is you. `react_choices` are the reactions to offer first (WhatsApp's six).
 
 The HTML uses these classes (styled by `beeper_threadview.lua`): `day`, `msg`, `me`
 (your own), `pending` (sent, not yet confirmed by the network), `sender`, `quote` (the
-message a reply answers), `att`, `img`, `react`, `more`, `note`. Links:
+message a reply answers), `att`, `img`, `file`, `fileinfo`, `react`, `more`, `note`. Links:
 
 - `bk:older`: load earlier messages (`older` cursor)
 - `bk:msg:<id>`: a message's name and time, and its reactions line; the plugin offers
@@ -88,6 +88,9 @@ message a reply answers), `att`, `img`, `react`, `more`, `note`. Links:
   hold anywhere in a message goes to the nearest one above it
 - `bk:img:<id>`: an image; `<img src="bkimg:<id>">` is swapped by the device for its
   downloaded copy (`GET /v1/img/<id>`)
+- `bk:file:<id>`: a PDF (`GET /v1/file/<id>`), drawn as a box with its name, then
+  `PDF, 177 KB · tap to open`. `files` lists the ids in the page. Other files stay a line of
+  text (`[file: notes.docx, 12 KB]`)
 
 `first_unread` is the first message from others that was unread when the chat was
 opened, so the device can open on that page.
@@ -137,6 +140,13 @@ when it's set. Asking claims the notes for KO Beeper, so T3 KOde won't get them 
 The image, at most `w` pixels wide, grayscale JPEG (with Pillow or ImageMagick on the
 bridge; otherwise the original). Cached on disk. Only images in a chat the device has
 opened since the bridge started are known.
+
+### `GET /v1/file/<id>`
+
+The PDF as Beeper has it (`application/pdf`), for the device to draw with KOReader's MuPDF.
+Only PDFs in a chat the device has opened since the bridge started are known; 415 when
+what Beeper serves isn't a PDF after all. Not cached on the bridge: the device keeps the
+20 it opened last.
 
 ### Updates: `GET /v1/update`, `POST /v1/update`, `GET /v1/plugin`, `GET /v1/plugin/files/<name>`
 

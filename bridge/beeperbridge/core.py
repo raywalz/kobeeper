@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import render
 from .beeper import BeeperError
+from .files import Files
 from .images import Images, asset_url
 from .names import Names, clean, looks_like_id
 
@@ -118,6 +119,7 @@ class Bridge:
         self.ring_url = ""  # the Index ring service's address (Config.ring_url); "" when off
         self.ids = Ids(state_dir / "ids.json" if state_dir else None)
         self.images = images or Images(client, state_dir / "images" if state_dir else None)
+        self.files = Files(client)
         self.names = Names(client)
         self._full_previews: dict[tuple[str, str], dict] = {}  # (chat id, message id) -> message
         self.cond = threading.Condition()
@@ -399,11 +401,20 @@ class Bridge:
                 image_ids.append(ref.split('src="bkimg:', 1)[1].split('"', 1)[0])
             return ref
 
+        file_ids: list[str] = []
+
+        def file_ref(att):
+            ref = self.files.ref(att)
+            if ref:
+                file_ids.append(ref.split('href="bk:file:', 1)[1].split('"', 1)[0])
+            return ref
+
         def ids(m):
             return self.ids.message(chat_id, str(m.get("id")))
 
         older = page.get("oldestCursor") if page.get("hasMore") else None
-        html = render.chat_html(messages, ids, image_ref=image_ref, older=bool(older), pending=pending)
+        html = render.chat_html(messages, ids, image_ref=image_ref, older=bool(older), pending=pending,
+                                file_ref=file_ref)
         title = render.plain_emoji(render.clean_name(chat.get("title") or "")) or "Chat"
         row = render.chat_row(chat, sid)
         caps = chat.get("capabilities") if isinstance(chat.get("capabilities"), dict) else {}
@@ -417,6 +428,7 @@ class Bridge:
             "unread": 0 if read else row["unread"],
             "html": html,
             "images": list(dict.fromkeys(image_ids)),
+            "files": list(dict.fromkeys(file_ids)),
             "older": older,
             "can_send": not chat.get("isReadOnly") and caps.get("canSendMessages", True) is not False,
             "messages": [self._message_row(chat_id, m, me, people) for m in messages if render.visible(m)],

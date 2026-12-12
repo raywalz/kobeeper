@@ -33,9 +33,11 @@ local T = require("ffi/util").template
 local Api = require("beeper_api")
 local Gestures = require("beeper_gestures")
 local Keyboard = require("beeper_keyboard")
+local PdfView = require("beeper_pdfview")
 local ThreadView = require("beeper_threadview")
 
-local MODULES = { "beeper_api", "beeper_gestures", "beeper_emoji", "beeper_keyboard", "beeper_threadview" }
+local MODULES = { "beeper_api", "beeper_gestures", "beeper_emoji", "beeper_keyboard", "beeper_pdfview",
+                  "beeper_threadview" }
 local LIST_LIMIT = 30
 local POLL_LIST = 30 -- seconds between checks of the chat list while it's on screen
 local POLL_CHAT = 15 -- seconds between checks of an open chat
@@ -774,6 +776,67 @@ local function placeImages(html, have)
 end
 
 -- ---------------------------------------------------------------------------
+-- PDFs
+
+local FILES_KEPT = 20 -- PDFs kept on the e-reader, the most recently opened
+
+local function fileDir()
+    local dir = DataStorage:getDataDir() .. "/cache/beeper-files"
+    if not lfs.attributes(dir, "mode") then
+        lfs.mkdir(DataStorage:getDataDir() .. "/cache")
+        lfs.mkdir(dir)
+    end
+    return dir
+end
+
+--- Keep the FILES_KEPT most recently opened PDFs, and nothing half-downloaded.
+local function pruneFiles(dir)
+    local files = {}
+    for name in lfs.dir(dir) do
+        local path = dir .. "/" .. name
+        if name:match("%.part$") then
+            os.remove(path)
+        elseif name:match("%.pdf$") then
+            table.insert(files, { path = path, time = lfs.attributes(path, "modification") or 0 })
+        end
+    end
+    table.sort(files, function(a, b) return a.time > b.time end)
+    for i = FILES_KEPT + 1, #files do os.remove(files[i].path) end
+end
+
+--- Open the PDF `id` (a bk:file: link), downloading it first if it isn't here yet.
+function Beeper:showFile(id, title)
+    local dir = fileDir()
+    local path = dir .. "/" .. id .. ".pdf"
+    if lfs.attributes(path, "mode") ~= "file" then
+        local ok, err = withBusy(_("Downloading PDF…"), function()
+            return self.api:download("/v1/file/" .. id, nil, path)
+        end)
+        if not ok then
+            notify(T(_("Couldn't download this PDF: %1"), tostring(err)))
+            return
+        end
+    end
+    lfs.touch(path) -- recently opened: kept longest
+    pruneFiles(dir)
+    local shown, why = PdfView.show(path, title or _("PDF"))
+    if not shown then
+        if why ~= "password" then os.remove(path) end -- a bad download: fetch it again next time
+        notify(why == "password" and _("This PDF is locked with a password, so it can't be shown here.")
+            or _("This PDF couldn't be opened."))
+    end
+end
+
+--- The file name a PDF link shows, for the viewer's title.
+local function fileTitle(html, id)
+    local name = html:match('<a href="bk:file:' .. id .. '">(.-)<br/>')
+    if not name then return nil end
+    name = name:gsub("<[^>]*>", ""):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&quot;", '"')
+        :gsub("&#x27;", "'"):gsub("&amp;", "&")
+    return name
+end
+
+-- ---------------------------------------------------------------------------
 -- one chat
 
 local OLDER_LINK = '<div class="more"><a href="bk:older">Earlier messages</a></div>'
@@ -803,16 +866,17 @@ function Beeper:composeChat(view)
     local parts = {}
     for _i, chunk in ipairs(earlier.chunks) do table.insert(parts, chunk) end
     table.insert(parts, view)
-    local html, images, messages = "", {}, {}
+    local html, images, messages, files = "", {}, {}, {}
     for i, part in ipairs(parts) do
         local h = str(part.html) or ""
         if i > 1 then h = h:gsub(OLDER_LINK, "", 1) end -- only the oldest page links further back
         if i == 1 and #parts > 1 and not earlier.older then h = h:gsub(OLDER_LINK, "", 1) end
         html = joinChunks(html, h)
         for _j, id in ipairs(part.images or {}) do table.insert(images, id) end
+        for _j, id in ipairs(part.files or {}) do table.insert(files, id) end
         for _j, m in ipairs(part.messages or {}) do messages[m.id] = m end
     end
-    return html, images, messages
+    return html, images, messages, files
 end
 
 function Beeper:openChat(id)
@@ -853,7 +917,9 @@ function Beeper:showChat(view, opts)
         page = old:currentPage() -- reading further up: stay put
     end
     local anchor = not page and anchorMessage(view, opts.update and self.view or nil) or nil
-    local html, images, messages = self:composeChat(view)
+    local html, images, messages, files = self:composeChat(view)
+    local wide = { ["bk:older"] = true }
+    for _i, id in ipairs(files) do wide["bk:file:" .. id] = true end -- a PDF's whole box is tappable
     self.messages = messages
     self:placeEmojiFont(imageDir())
     local viewer
@@ -865,7 +931,7 @@ function Beeper:showChat(view, opts)
         start_page = page,
         anchor_uri = anchor and ("bk:msg:" .. anchor) or nil,
         start_at_bottom = true,
-        wide_links = { ["bk:older"] = true },
+        wide_links = wide,
         hold_link_prefix = "bk:msg:", -- hold a message: react, reply, who reacted
         refresh = (opts.update and old) and "ui" or "full",
         title_hold_callback = function() self:chatActions(view, true) end,
@@ -875,6 +941,8 @@ function Beeper:showChat(view, opts)
             end
             local image = uri:match("^bk:img:(%w+)$")
             if image then return self:showImage(image) end
+            local file = uri:match("^bk:file:(%w+)$")
+            if file then return self:showFile(file, fileTitle(html, file)) end
             local msg = uri:match("^bk:msg:(%w+)$")
             if msg and self.messages[msg] then return self:messageActions(view, self.messages[msg]) end
         end,
