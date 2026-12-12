@@ -881,7 +881,9 @@ function Beeper:showChat(view, opts)
         close_callback = function()
             if self.viewer == viewer then
                 self:stopChatPoll()
+                if self.uncover_check then UIManager:unschedule(self.uncover_check) end
                 self.viewer, self.view, self.earlier = nil, nil, nil
+                self.held_view, self.uncover_check = nil, nil
                 self:refreshListOnReturn()
             end
         end,
@@ -919,6 +921,39 @@ function Beeper:stopChatPoll()
     end
 end
 
+--- Whether a window is open over the chat: a menu (a message's, the emoji picker, the
+--- chat's), a photo, a notice. Drawing the chat again shows it on top of everything, so a
+--- redraw waits while one is (see redrawWhenUncovered).
+function Beeper:chatCovered()
+    local stack = UIManager._window_stack
+    if type(stack) ~= "table" or not self.viewer then return false end
+    for i = #stack, 1, -1 do
+        if stack[i].widget == self.viewer then return false end
+        if stack[i].widget then return true end
+    end
+    return false
+end
+
+--- Once nothing covers the chat, draw what was held back: a newer chat (held_view), or
+--- the same one again (chat_stale, for its draft row). The text box does this itself
+--- when it closes (endTyping).
+function Beeper:redrawWhenUncovered()
+    if self.uncover_check then return end
+    self.uncover_check = function()
+        self.uncover_check = nil
+        if not self.view or self.typing then return end
+        if self:chatCovered() then return self:redrawWhenUncovered() end
+        local held, stale = self.held_view, self.chat_stale
+        self.held_view, self.chat_stale = nil, nil
+        if held and held.id == self.view.id then
+            self:showChat(held, { update = true })
+        elseif stale or held then
+            self:redrawChat()
+        end
+    end
+    UIManager:scheduleIn(1, self.uncover_check)
+end
+
 function Beeper:scheduleChatPoll()
     self:stopChatPoll()
     local view = self.view
@@ -930,10 +965,12 @@ function Beeper:scheduleChatPoll()
             local ok, body = self.api:chatChangedSince(view.id, view.v, self:markReadOnOpen())
             if self.view ~= view then return end
             if ok and body.changed == true then
-                if self.typing then
-                    -- Don't draw over the text box; show it when the box closes.
+                if self.typing or self:chatCovered() then
+                    -- Don't draw over the text box, or a menu or photo opened from the chat
+                    -- (the new chat would cover it): show it when that closes.
                     self.held_view = body
                     view.v = body.v
+                    if not self.typing then self:redrawWhenUncovered() end
                 else
                     self:showChat(body, { update = true })
                     return
@@ -1315,6 +1352,10 @@ end
 --- The open chat again, as it was (for its draft row): where you were reading, or at the end.
 function Beeper:redrawChat()
     local viewer = self.viewer
+    if self.view and viewer and not self.typing and self:chatCovered() then
+        self.chat_stale = true
+        return self:redrawWhenUncovered()
+    end
     if self.view and viewer and not self.typing then
         self:showChat(self.view, { update = true, page = not viewer:atLastPage() and viewer:currentPage() or nil })
     end
